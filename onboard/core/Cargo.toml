@@ -1,0 +1,12 @@
+[package]
+name = "boitata-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Núcleo de bordo da Boitatá: protocolo, estimador e lógica de voo (no_std)"
+
+[dependencies]
+heapless = "0.8"
+hmac = { version = "0.12", default-features = false }
+libm = "0.2"
+sha2 = { version = "0.10", default-features = false }

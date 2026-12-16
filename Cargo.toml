@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["onboard/core", "bridge"]
+# Têm alvo e dependências próprios (STM32 e Tauri).
+exclude = ["onboard/firmware", "desktop/src-tauri"]
+
+[profile.release]
+debug = 1

@@ -1,0 +1,14 @@
+target/
+gcs-web/node_modules/
+gcs-web/dist/
+desktop/node_modules/
+desktop/src-tauri/binaries/
+desktop/src-tauri/gen/
+
+# Estado gravado pela ponte em tempo de execução
+/estacao.json
+/voos.json
+/bridge/estacao.json
+/bridge/voos.json
+logs/
+*.json.tmp

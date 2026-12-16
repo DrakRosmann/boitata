@@ -1,0 +1,475 @@
+//! Mensagens da Boitatá. Inteiros e floats em big-endian, como manda o CCSDS.
+//! O formato está descrito em `docs/protocolo.md`.
+
+use crate::frame::MAX_PAYLOAD;
+use heapless::Vec;
+
+pub const FW_VERSION: [u8; 3] = [0, 1, 0];
+
+/// APIDs: telemetria do veículo é `TM_VEHICLE | id`, da caixa de ignição `TM_PAD | id`.
+pub const TM_VEHICLE: u16 = 0x100;
+pub const TM_PAD: u16 = 0x200;
+pub const TC_VEHICLE: u16 = 0x010;
+pub const TC_PAD: u16 = 0x020;
+
+pub mod id {
+    pub const STATUS: u16 = 1;
+    pub const NAV: u16 = 2;
+    pub const EVENT: u16 = 3;
+    pub const ACK: u16 = 4;
+    pub const PARAM: u16 = 5;
+    pub const ENV: u16 = 6;
+    pub const SPACE: u16 = 7;
+    pub const ORBIT: u16 = 8;
+    pub const PAD: u16 = 9;
+}
+
+macro_rules! code_enum {
+    ($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $var:ident = $val:expr),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        #[repr(u8)]
+        pub enum $name { $($(#[$vm])* $var = $val),+ }
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$var),+];
+            pub fn from_u8(v: u8) -> Option<$name> {
+                Self::ALL.iter().copied().find(|x| *x as u8 == v)
+            }
+            pub fn name(self) -> &'static str {
+                match self { $($name::$var => stringify!($var)),+ }
+            }
+        }
+    };
+}
+
+code_enum! {
+    Class {
+        /// Foguete: do modelismo ao de sondagem.
+        Rocket = 1,
+        /// Sonda atmosférica: balão, CanSat.
+        Probe = 2,
+        /// Nave em órbita: CubeSat, satélite, cápsula.
+        Spacecraft = 3,
+    }
+}
+
+code_enum! {
+    /// Fase do voo (foguete e sonda) ou modo (nave).
+    State {
+        Boot = 0,
+        /// No chão, desarmado.
+        Ground = 1,
+        /// Armado na rampa, esperando a decolagem.
+        Armed = 2,
+        /// Motor queimando.
+        Boost = 3,
+        /// Subindo sem motor.
+        Coast = 4,
+        /// Passou do apogeu, acima da altitude do paraquedas piloto.
+        Ballistic = 5,
+        /// Descendo no piloto.
+        Drogue = 6,
+        /// Descendo no principal.
+        Main = 7,
+        Landed = 8,
+        /// Balão subindo.
+        Ascent = 10,
+        /// Sonda descendo.
+        Descent = 11,
+        /// Nave parando o giro depois da separação.
+        Detumble = 20,
+        Safe = 21,
+        Nominal = 22,
+        Science = 23,
+        Downlink = 24,
+    }
+}
+
+code_enum! {
+    EventCode {
+        Boot = 1,
+        Armed = 2,
+        Disarmed = 3,
+        Liftoff = 4,
+        Burnout = 5,
+        Staging = 6,
+        StageIgnition = 7,
+        Apogee = 8,
+        DrogueCmd = 9,
+        DrogueOk = 10,
+        MainCmd = 11,
+        MainOk = 12,
+        Landed = 13,
+        Burst = 14,
+        Cutdown = 15,
+        ModeChange = 16,
+        LowBattery = 17,
+        /// O temporizador de reserva abriu o paraquedas, não o estimador.
+        BackupTimer = 18,
+        ManualDeploy = 19,
+        SafeMode = 20,
+    }
+}
+
+code_enum! {
+    Cmd {
+        Ping = 1,
+        Arm = 2,
+        Disarm = 3,
+        /// Abre um paraquedas à mão (arg: 0 piloto, 1 principal).
+        Deploy = 4,
+        ParamSet = 5,
+        ParamList = 6,
+        Buzzer = 7,
+        /// Zera a altitude e refaz o alinhamento, no chão.
+        Zero = 8,
+        Reboot = 9,
+        /// Corta a linha do balão.
+        Cutdown = 10,
+        SetMode = 11,
+        Payload = 12,
+        PadArm = 32,
+        PadDisarm = 33,
+        PadFire = 34,
+        PadSiren = 35,
+    }
+}
+
+code_enum! {
+    AckResult {
+        Ok = 0,
+        Denied = 1,
+        Invalid = 2,
+        Unknown = 3,
+    }
+}
+
+code_enum! {
+    /// Por que um comando foi negado.
+    Reason {
+        None = 0,
+        NotOnGround = 1,
+        NotArmed = 2,
+        NoSensors = 3,
+        Continuity = 4,
+        LowBattery = 5,
+        KeyOff = 6,
+        BadState = 7,
+        Tilted = 8,
+        StillOnGround = 9,
+        WrongVehicle = 10,
+    }
+}
+
+pub mod flag {
+    pub const ARMED: u16 = 1;
+    pub const GPS: u16 = 1 << 1;
+    pub const BARO: u16 = 1 << 2;
+    pub const IMU: u16 = 1 << 3;
+    pub const LOG: u16 = 1 << 4;
+    pub const LOW_BATT: u16 = 1 << 5;
+    /// Barômetro ignorado (transônico).
+    pub const LOCKOUT: u16 = 1 << 6;
+    pub const BUZZER: u16 = 1 << 7;
+    /// Ainda com a chave de comando de fábrica.
+    pub const DEFAULT_KEY: u16 = 1 << 8;
+    pub const PAYLOAD: u16 = 1 << 9;
+
+    // Caixa de ignição
+    pub const PAD_KEY: u16 = 1;
+    pub const PAD_ARMED: u16 = 1 << 1;
+    pub const PAD_CONT: u16 = 1 << 2;
+    pub const PAD_SIREN: u16 = 1 << 3;
+    pub const PAD_FIRING: u16 = 1 << 4;
+    pub const PAD_FIRED: u16 = 1 << 5;
+}
+
+/// Bits de `Status::deploy`.
+pub mod deploy {
+    pub const DROGUE_CMD: u8 = 1;
+    pub const MAIN_CMD: u8 = 1 << 1;
+    pub const DROGUE_OK: u8 = 1 << 2;
+    pub const MAIN_OK: u8 = 1 << 3;
+    /// Circuito ou trava do piloto pronto (continuidade).
+    pub const DROGUE_READY: u8 = 1 << 4;
+    pub const MAIN_READY: u8 = 1 << 5;
+}
+
+pub type Buf = Vec<u8, MAX_PAYLOAD>;
+
+/// Escrita em sequência; o tamanho das mensagens é fixo e cabe em `MAX_PAYLOAD`.
+#[derive(Default)]
+struct W(Buf);
+/// Leitura em sequência; `None` no fim prematuro.
+struct R<'a>(&'a [u8]);
+
+macro_rules! prim {
+    ($($t:ident),+) => {
+        impl W { $(fn $t(mut self, v: $t) -> Self { let _ = self.0.extend_from_slice(&v.to_be_bytes()); self })+ }
+        impl R<'_> { $(fn $t(&mut self) -> Option<$t> {
+            const N: usize = core::mem::size_of::<$t>();
+            if self.0.len() < N { return None; }
+            let (a, b) = self.0.split_at(N);
+            self.0 = b;
+            Some($t::from_be_bytes(a.try_into().ok()?))
+        })+ }
+    };
+}
+prim!(u8, i8, u16, i16, u32, i32, u64, f32, f64);
+
+/// Escala para inteiro com saturação (o `as` do Rust satura e leva NaN a 0).
+fn si16(v: f32, k: f32) -> i16 {
+    libm::roundf(v * k) as i16
+}
+
+macro_rules! message {
+    ($(#[$m:meta])* $name:ident { $($f:ident : $t:ident),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, PartialEq, Default)]
+        pub struct $name { $(pub $f: $t),+ }
+        impl $name {
+            pub fn encode(&self) -> Buf {
+                W::default()$(.$t(self.$f))+.0
+            }
+            /// Aceita bytes a mais no fim: versões novas podem acrescentar campos.
+            pub fn decode(b: &[u8]) -> Option<$name> {
+                let mut r = R(b);
+                Some($name { $($f: r.$t()?),+ })
+            }
+        }
+    };
+}
+
+message! {
+    /// Saúde do computador de bordo, 1 Hz.
+    Status {
+        t_ms: u32, class: u8, state: u8, stage: u8, flags: u16,
+        batt_mv: u16, batt_ma: i16, temp_c: i8, rssi: i8,
+        tc_ok: u16, tc_bad: u16, deploy: u8,
+        max_alt: f32, max_vel: f32, max_acc: f32,
+        params_crc: u16, session: u32, fw_major: u8, fw_minor: u8, fw_patch: u8,
+    }
+}
+
+message! {
+    /// Navegação, `NAV_HZ` vezes por segundo. Escalas: posição 1e-7 grau;
+    /// aceleração 0,1 m/s²; ângulos e taxa 0,1°.
+    NavRaw {
+        t_ms: u32, lat: i32, lon: i32, alt_msl: f32, alt: f32, vz: f32,
+        vn: f32, ve: f32, ax: i16, ay: i16, az: i16, tilt: i16, tilt_az: i16, roll_rate: i16,
+        pressure: f32, sats: u8, fix: u8,
+    }
+}
+
+/// Navegação em unidades de engenharia.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Nav {
+    pub t_ms: u32,
+    pub lat: f64,
+    pub lon: f64,
+    /// Altitude do GPS acima do nível do mar, m.
+    pub alt_msl: f32,
+    /// Altitude estimada acima da rampa, m.
+    pub alt: f32,
+    /// Velocidade vertical estimada, m/s.
+    pub vz: f32,
+    pub vn: f32,
+    pub ve: f32,
+    /// Aceleração no corpo (x para o nariz), m/s².
+    pub acc: [f32; 3],
+    /// Ângulo do nariz com a vertical e para onde ele tomba, graus.
+    pub tilt: f32,
+    pub tilt_az: f32,
+    pub roll_rate: f32,
+    pub pressure: f32,
+    pub sats: u8,
+    /// 0 sem posição, 2 = 2D, 3 = 3D.
+    pub fix: u8,
+}
+
+impl Nav {
+    pub fn encode(&self) -> Buf {
+        NavRaw {
+            t_ms: self.t_ms,
+            lat: libm::round(self.lat * 1e7) as i32,
+            lon: libm::round(self.lon * 1e7) as i32,
+            alt_msl: self.alt_msl,
+            alt: self.alt,
+            vz: self.vz,
+            vn: self.vn,
+            ve: self.ve,
+            ax: si16(self.acc[0], 10.0),
+            ay: si16(self.acc[1], 10.0),
+            az: si16(self.acc[2], 10.0),
+            tilt: si16(self.tilt, 10.0),
+            tilt_az: si16(self.tilt_az, 10.0),
+            roll_rate: si16(self.roll_rate, 10.0),
+            pressure: self.pressure,
+            sats: self.sats,
+            fix: self.fix,
+        }
+        .encode()
+    }
+    pub fn decode(b: &[u8]) -> Option<Nav> {
+        let r = NavRaw::decode(b)?;
+        Some(Nav {
+            t_ms: r.t_ms,
+            lat: r.lat as f64 * 1e-7,
+            lon: r.lon as f64 * 1e-7,
+            alt_msl: r.alt_msl,
+            alt: r.alt,
+            vz: r.vz,
+            vn: r.vn,
+            ve: r.ve,
+            acc: [r.ax as f32 / 10.0, r.ay as f32 / 10.0, r.az as f32 / 10.0],
+            tilt: r.tilt as f32 / 10.0,
+            tilt_az: r.tilt_az as f32 / 10.0,
+            roll_rate: r.roll_rate as f32 / 10.0,
+            pressure: r.pressure,
+            sats: r.sats,
+            fix: r.fix,
+        })
+    }
+}
+
+message! {
+    /// Evento de voo. Vai repetido algumas vezes; `n` deixa o solo descartar as cópias.
+    Event { t_ms: u32, n: u8, code: u8, arg: u8, alt: f32, vz: f32 }
+}
+
+message! {
+    Ack { counter: u32, cmd: u8, result: u8, reason: u8 }
+}
+
+/// Um parâmetro, com o nome: a estação não depende da versão do firmware.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub index: u8,
+    pub count: u8,
+    pub value: f32,
+    pub name: heapless::String<12>,
+}
+
+impl Param {
+    pub fn encode(&self) -> Buf {
+        let mut w = W::default().u8(self.index).u8(self.count).f32(self.value);
+        let _ = w.0.extend_from_slice(self.name.as_bytes());
+        w.0
+    }
+    pub fn decode(b: &[u8]) -> Option<Param> {
+        let mut r = R(b);
+        let (index, count, value) = (r.u8()?, r.u8()?, r.f32()?);
+        let name = core::str::from_utf8(r.0).ok()?.try_into().ok()?;
+        Some(Param { index, count, value, name })
+    }
+}
+
+message! {
+    /// Carga útil e ambiente, 1 Hz (sonda atmosférica; opcional no foguete). NaN = sem sensor.
+    Env { t_ms: u32, temp_c: f32, humidity: f32, uv: f32, radiation: f32, light: f32 }
+}
+
+message! {
+    /// Subsistemas da nave, 1 Hz. Taxas em 0,01°/s, erro de apontamento em 0,01°.
+    Space {
+        t_ms: u32, soc: u8, sunlit: u8, solar_mw: u16, load_mw: u16,
+        rate_x: i16, rate_y: i16, rate_z: i16, point_err: u16,
+        wheel_x: i16, wheel_y: i16, wheel_z: i16,
+        stored_kb: u32, sent_kb: u32, panel_c: i8, boots: u16, antenna: u8,
+    }
+}
+
+message! {
+    /// Elementos médios (TEME, para o SGP4) da órbita da nave, a cada 10 s.
+    Orbit {
+        epoch_ms: u64, mean_motion: f64, ecc: f32, inc: f32, raan: f32, argp: f32, mean_anomaly: f32, bstar: f32,
+    }
+}
+
+message! {
+    /// Caixa de ignição e estação meteorológica da rampa, 2 Hz.
+    PadStatus {
+        t_ms: u32, flags: u16, batt_mv: u16, wind: f32, wind_dir: u16, gust: f32,
+        temp_c: f32, humidity: u8, pressure: f32, fired_ms: u32, session: u32,
+    }
+}
+
+// ---------- telecomando ----------
+
+/// Telecomando: `cmd u8, contador u32, args…, assinatura 8 bytes`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Command {
+    pub cmd: u8,
+    pub counter: u32,
+    pub args: Vec<u8, 16>,
+}
+
+impl Command {
+    pub fn encode(&self, key: &crate::auth::Key, apid: u16, session: u32) -> Buf {
+        let mut w = W::default().u8(self.cmd).u32(self.counter).0;
+        let _ = w.extend_from_slice(&self.args);
+        let mac = crate::auth::sign(key, apid, session, &w);
+        let _ = w.extend_from_slice(&mac);
+        w
+    }
+    /// Separa o comando da parte assinada e da assinatura; quem confere é o `Guard`.
+    pub fn decode(b: &[u8]) -> Option<(Command, &[u8], &[u8])> {
+        if b.len() < 5 + crate::auth::MAC_LEN {
+            return None;
+        }
+        let (signed, mac) = b.split_at(b.len() - crate::auth::MAC_LEN);
+        let mut r = R(signed);
+        Some((Command { cmd: r.u8()?, counter: r.u32()?, args: Vec::from_slice(r.0).ok()? }, signed, mac))
+    }
+    pub fn arg_u8(&self) -> Option<u8> {
+        self.args.first().copied()
+    }
+    /// Argumentos do `ParamSet`: índice e valor.
+    pub fn arg_param(&self) -> Option<(u8, f32)> {
+        let mut r = R(&self.args);
+        Some((r.u8()?, r.f32()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nav_ida_e_volta() {
+        let n = Nav {
+            t_ms: 123456, lat: -2.3733311, lon: -44.3964222, alt_msl: 1234.5, alt: 1190.25, vz: -12.5, vn: 3.0, ve: -4.0,
+            acc: [98.1, -0.4, 0.3], tilt: 4.2, tilt_az: 271.0, roll_rate: -720.5, pressure: 87000.0, sats: 11, fix: 3,
+        };
+        let d = Nav::decode(&n.encode()).unwrap();
+        assert!((d.lat - n.lat).abs() < 1e-7 && (d.lon - n.lon).abs() < 1e-7);
+        assert_eq!((d.acc[0], d.tilt, d.roll_rate, d.sats), (98.1, 4.2, -720.5, 11));
+    }
+
+    #[test]
+    fn satura_em_vez_de_dar_a_volta() {
+        let n = Nav { acc: [9000.0, -9000.0, f32::NAN], ..Default::default() };
+        let d = Nav::decode(&n.encode()).unwrap();
+        assert_eq!(d.acc, [3276.7, -3276.8, 0.0]);
+    }
+
+    #[test]
+    fn campos_a_mais_no_fim() {
+        let e = Event { t_ms: 1, n: 2, code: 8, arg: 0, alt: 300.0, vz: 0.0 };
+        let mut b = e.encode();
+        b.push(99).unwrap();
+        assert_eq!(Event::decode(&b), Some(e));
+        assert_eq!(Event::decode(&b[..5]), None);
+    }
+
+    #[test]
+    fn comando_assinado() {
+        let key = crate::auth::key_from_phrase("k");
+        let c = Command { cmd: Cmd::Deploy as u8, counter: 77, args: Vec::from_slice(&[1]).unwrap() };
+        let b = c.encode(&key, TC_VEHICLE, 3);
+        let (d, signed, mac) = Command::decode(&b).unwrap();
+        assert_eq!(d, c);
+        assert!(crate::auth::verify(&key, TC_VEHICLE, 3, signed, mac));
+        assert!(!crate::auth::verify(&key, TC_PAD, 3, signed, mac));
+    }
+}

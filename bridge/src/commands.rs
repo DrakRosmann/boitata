@@ -1,0 +1,206 @@
+//! Comandos da interface.
+
+use crate::{online, station, Shared};
+use boitata_bridge::motor::parse_eng;
+use boitata_bridge::simulator::onboard_params;
+use boitata_core::msg::{Cmd, State};
+use boitata_core::params::Params;
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Command {
+    /// Telecomando sem argumento ou com um número (modo, ligado/desligado).
+    Uplink {
+        name: String,
+        #[serde(default)]
+        arg: Option<u8>,
+    },
+    ParamSet { name: String, value: f32 },
+    /// Manda ao veículo os parâmetros que saem do perfil (estágios e altitudes dos paraquedas).
+    PushProfile,
+    CountStart,
+    CountHold,
+    CountResume,
+    CountScrub,
+    Check { index: usize, done: bool },
+    Vote { who: String, go: Option<bool> },
+    ConfigSet { patch: Box<station::Patch> },
+    Plan {
+        #[serde(default)]
+        runs: Option<usize>,
+    },
+    /// Busca o vento previsto para daqui a `hours` horas.
+    WindFetch {
+        #[serde(default)]
+        hours: f64,
+    },
+    TleFetch { query: String },
+    TleText { text: String },
+    MotorsImport { text: String },
+    MotorDelete { name: String },
+    Replay {
+        #[serde(default)]
+        paused: Option<bool>,
+        #[serde(default)]
+        speed: Option<f64>,
+        #[serde(default)]
+        seek: Option<f64>,
+    },
+    FlightNote { n: u32, text: String },
+    FlightDelete { n: u32 },
+}
+
+pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
+    match c {
+        Command::Uplink { name, arg } => {
+            let cmd = Cmd::ALL.iter().copied().find(|c| c.name() == name).ok_or_else(|| format!("comando desconhecido: {name}"))?;
+            if matches!(cmd, Cmd::PadArm | Cmd::PadFire) {
+                return Err("a caixa de ignição só é acionada pela contagem".into());
+            }
+            if matches!(cmd, Cmd::ParamSet) {
+                return Err("use param_set".into());
+            }
+            let arg = match cmd {
+                Cmd::Deploy | Cmd::Buzzer | Cmd::SetMode | Cmd::Payload | Cmd::PadSiren => vec![arg.ok_or("falta o argumento do comando")?],
+                _ => vec![],
+            };
+            s.link.command(cmd, &arg)
+        }
+        Command::ParamSet { name, value } => set_param(s, &name, value),
+        Command::PushProfile => {
+            let p = s.station.lock().unwrap().profile.clone();
+            for (n, v) in onboard_params(&p) {
+                set_param(s, n, v)?;
+            }
+            Ok(())
+        }
+        Command::CountStart => s.with_launch(|l, cfg, c, now| (l.start(cfg, c, now), vec![])),
+        Command::CountResume => s.with_launch(|l, cfg, c, now| (l.resume(cfg, c, now), vec![])),
+        Command::CountHold => {
+            s.with_launch(|l, _, _, now| ((), l.hold("manual", now)));
+            Ok(())
+        }
+        Command::CountScrub => {
+            s.with_launch(|l, _, _, _| ((), l.scrub()));
+            Ok(())
+        }
+        Command::Check { index, done } => {
+            s.with_launch(|l, cfg, _, _| (l.check(cfg, index, done), vec![]));
+            Ok(())
+        }
+        Command::Vote { who, go } => {
+            s.with_launch(|l, cfg, _, now| ((), l.vote(cfg, &who, go, now)));
+            Ok(())
+        }
+        Command::ConfigSet { patch } => {
+            let replan = patch.site.is_some() || patch.rail.is_some() || patch.profile.is_some() || patch.wind.is_some();
+            let retrack = patch.site.is_some() || patch.profile.is_some();
+            if patch.launch.is_some() && !matches!(s.launch.lock().unwrap().phase, crate::launch::Phase::Idle | crate::launch::Phase::Flight) {
+                return Err("cancele a contagem antes de mudar a configuração dela".into());
+            }
+            let key = patch.key.is_some();
+            s.station.lock().unwrap().apply(*patch)?;
+            if key {
+                let k = s.station.lock().unwrap().key.clone();
+                s.link.set_key(&k);
+            }
+            s.save_station();
+            s.emit_station();
+            if replan {
+                s.replan(150);
+            }
+            if retrack {
+                s.retrack();
+            }
+            Ok(())
+        }
+        Command::Plan { runs } => {
+            s.replan(runs.unwrap_or(300).min(2000));
+            Ok(())
+        }
+        Command::WindFetch { hours } => {
+            let site = s.station.lock().unwrap().site.ok_or("defina antes o local de lançamento")?;
+            let at = boitata_bridge::now_ms() + (hours.clamp(0.0, 168.0) * 3_600_000.0) as u64;
+            let (wind, t) = online::fetch_wind(site, at)?;
+            {
+                let mut st = s.station.lock().unwrap();
+                st.wind = wind;
+                st.wind_source = "open-meteo".into();
+                st.wind_time = t;
+            }
+            s.save_station();
+            s.emit_station();
+            s.replan(150);
+            Ok(())
+        }
+        Command::TleFetch { query } => set_tle(s, online::fetch_tle(&query)?),
+        Command::TleText { text } => set_tle(s, online::parse_tle(&text).ok_or("não achei as duas linhas do TLE no texto")?),
+        Command::MotorsImport { text } => {
+            let new = parse_eng(&text)?;
+            let names: Vec<String> = new.iter().map(|m| m.name.clone()).collect();
+            {
+                let mut st = s.station.lock().unwrap();
+                st.motors.retain(|m| !names.contains(&m.name));
+                st.motors.extend(new);
+                if st.motors.len() > 500 {
+                    return Err("motores demais guardados (máximo 500)".into());
+                }
+            }
+            s.save_station();
+            s.emit_station();
+            s.emit(json!({"type": "notice", "key": "motors", "names": names}));
+            Ok(())
+        }
+        Command::MotorDelete { name } => {
+            s.station.lock().unwrap().motors.retain(|m| m.name != name);
+            s.save_station();
+            s.emit_station();
+            Ok(())
+        }
+        Command::Replay { paused, speed, seek } => {
+            s.link.replay().ok_or("não é uma reprodução")?.control(paused, speed, seek);
+            Ok(())
+        }
+        Command::FlightNote { n, text } => {
+            if let Some(f) = s.flights.lock().unwrap().iter_mut().find(|f| f.n == n) {
+                f.notes = text.chars().take(2000).collect();
+            }
+            s.save_flights();
+            Ok(())
+        }
+        Command::FlightDelete { n } => {
+            s.flights.lock().unwrap().retain(|f| f.n != n);
+            s.save_flights();
+            Ok(())
+        }
+    }
+}
+
+fn set_param(s: &Shared, name: &str, value: f32) -> Result<(), String> {
+    let i = Params::index(name).ok_or_else(|| format!("parâmetro desconhecido: {name}"))?;
+    let d = &boitata_core::params::DEFS[i];
+    if !(value >= d.min && value <= d.max) {
+        return Err(format!("{name}: use de {} a {}", d.min, d.max));
+    }
+    if s.vehicle.lock().unwrap().state() == Some(State::Armed) {
+        return Err("desarme o veículo antes de mudar parâmetros".into());
+    }
+    let mut arg = vec![i as u8];
+    arg.extend(value.to_be_bytes());
+    s.link.command(Cmd::ParamSet, &arg)
+}
+
+fn set_tle(s: &Arc<Shared>, (name, l1, l2): (String, String, String)) -> Result<(), String> {
+    boitata_bridge::orbit::Sat::from_tle(&name, &l1, &l2)?;
+    {
+        let mut st = s.station.lock().unwrap();
+        st.profile.space = boitata_bridge::profile::Space { name, tle1: l1, tle2: l2 };
+    }
+    s.save_station();
+    s.emit_station();
+    s.retrack();
+    Ok(())
+}

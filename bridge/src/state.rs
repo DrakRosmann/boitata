@@ -1,0 +1,457 @@
+//! O que a estação sabe do veículo agora, e o que dá para concluir daí: distância, para onde
+//! apontar a antena, vento medido e pouso previsto.
+
+use boitata_bridge::geo::{self, dist_bearing};
+use boitata_bridge::orbit::{tle_from_orbit, Sat};
+use boitata_bridge::physics::{air, terminal, WindLayer};
+use boitata_bridge::planner::{predict_landing, Site};
+use boitata_bridge::profile::{Kind, Profile};
+use boitata_core::frame::Packet;
+use boitata_core::msg::{self, deploy, flag, id, Ack, Class, Cmd, Env, Event, EventCode, Nav, Orbit, PadStatus, Param, Reason, Space, State, Status};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+const MAX_TRACK: usize = 20_000;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct EventView {
+    pub n: u8,
+    pub t_ms: u32,
+    /// Segundos desde a decolagem, se já houve.
+    pub t: Option<f64>,
+    pub code: String,
+    pub arg: u8,
+    pub alt: f32,
+    pub vz: f32,
+    pub at: u64,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct TrackPoint(pub f64, pub f64, pub f64, pub f32, pub f32); // t (s de bordo), lat, lon, alt, vz
+
+/// Novidades de um pacote, para avisar as interfaces.
+pub enum News {
+    Event(EventView),
+    Ack { pad: bool, ack: Ack, cmd: String, reason: String },
+    Param { name: String, value: f32, index: u8, count: u8 },
+    /// O computador de bordo é outro ou reiniciou.
+    Session { pad: bool, session: u32 },
+    Orbit,
+}
+
+#[derive(Default)]
+pub struct Vehicle {
+    pub status: Option<Status>,
+    pub nav: Option<Nav>,
+    pub env: Option<Env>,
+    pub space: Option<Space>,
+    pub orbit: Option<Orbit>,
+    pub pad: Option<PadStatus>,
+    /// Só um rastreador GPS (NMEA), sem computador de bordo da Boitatá.
+    pub tracker: bool,
+    heard: Option<Instant>,
+    pad_heard: Option<Instant>,
+    pub last_fix: Option<(f64, f64, f32, u64)>,
+    pub events: Vec<EventView>,
+    seen: Vec<(u8, u32)>,
+    pub track: Vec<TrackPoint>,
+    pub liftoff_ms: Option<u32>,
+    landed_ms: Option<u32>,
+    pub params: BTreeMap<String, f32>,
+    seq: HashMap<u16, u16>,
+    received: u64,
+    lost: u64,
+    window: Vec<(Instant, u32, u32)>,
+    /// Vento medido pela deriva no balão ou no paraquedas, por faixa de 250 m: (leste, norte, n).
+    drift: BTreeMap<i32, (f64, f64, f64)>,
+    /// Velocidade vertical suavizada, para a previsão de pouso.
+    sink: f64,
+}
+
+fn class_name(c: u8) -> Option<&'static str> {
+    Class::from_u8(c).map(|c| match c {
+        Class::Rocket => "rocket",
+        Class::Probe => "probe",
+        Class::Spacecraft => "spacecraft",
+    })
+}
+
+fn finite(v: f32) -> Value {
+    if v.is_finite() { json!(v) } else { Value::Null }
+}
+
+impl Vehicle {
+    pub fn connected(&self) -> bool {
+        let limit = if self.state().is_some_and(|s| s >= State::Detumble) { 5 } else { 3 };
+        self.heard.is_some_and(|t| t.elapsed() < Duration::from_secs(limit))
+    }
+    pub fn pad_connected(&self) -> bool {
+        self.pad_heard.is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+    }
+    /// Reprodução pausada: o silêncio não é perda de sinal.
+    pub fn hold(&mut self) {
+        let now = Instant::now();
+        self.heard = self.heard.map(|_| now);
+        self.pad_heard = self.pad_heard.map(|_| now);
+    }
+    pub fn state(&self) -> Option<State> {
+        self.status.and_then(|s| State::from_u8(s.state))
+    }
+    pub fn kind(&self) -> Option<&'static str> {
+        self.status.and_then(|s| class_name(s.class))
+    }
+    pub fn in_flight(&self) -> bool {
+        self.state().is_some_and(|s| matches!(s, State::Boost | State::Coast | State::Ballistic | State::Drogue | State::Main | State::Ascent | State::Descent))
+    }
+    pub fn has(&self, f: u16) -> bool {
+        self.status.is_some_and(|s| s.flags & f != 0)
+    }
+
+    pub fn flight_time(&self) -> Option<f64> {
+        let t0 = self.liftoff_ms?;
+        let now = self.landed_ms.or(self.nav.map(|n| n.t_ms))?;
+        Some(now.saturating_sub(t0) as f64 / 1000.0)
+    }
+
+    fn count(&mut self, p: &Packet) {
+        let source = p.apid & 0x700;
+        let last = self.seq.insert(source, p.seq);
+        let gap = match last {
+            // Uma diferença enorme é reinício ou pacote velho, não perda.
+            Some(l) => match p.seq.wrapping_sub(l) & 0x3FFF {
+                0 => 0,
+                d if d < 2000 => d as u32 - 1,
+                _ => 0,
+            },
+            None => 0,
+        };
+        self.received += 1;
+        self.lost += gap as u64;
+        let now = Instant::now();
+        self.window.push((now, 1, gap));
+        self.window.retain(|w| now.duration_since(w.0) < Duration::from_secs(5));
+    }
+
+    pub fn on_packet(&mut self, p: &Packet, now: u64) -> Vec<News> {
+        if p.tc {
+            return vec![];
+        }
+        self.count(p);
+        let pad = p.apid & 0x700 == msg::TM_PAD;
+        let code = p.apid & 0xFF;
+        let b = &p.payload;
+        if pad {
+            self.pad_heard = Some(Instant::now());
+        } else {
+            self.heard = Some(Instant::now());
+            self.tracker = false;
+        }
+        let mut news = vec![];
+        match code {
+            id::PAD if pad => {
+                if let Some(s) = PadStatus::decode(b) {
+                    if self.pad.is_none_or(|o| o.session != s.session) {
+                        news.push(News::Session { pad: true, session: s.session });
+                    }
+                    self.pad = Some(s);
+                }
+            }
+            id::ACK => {
+                if let Some(a) = Ack::decode(b) {
+                    news.push(News::Ack {
+                        pad,
+                        ack: a,
+                        cmd: Cmd::from_u8(a.cmd).map_or_else(|| format!("{}", a.cmd), |c| c.name().into()),
+                        reason: Reason::from_u8(a.reason).map_or("None", Reason::name).into(),
+                    });
+                }
+            }
+            _ if pad => {}
+            id::STATUS => {
+                if let Some(s) = Status::decode(b) {
+                    if self.status.is_none_or(|o| o.session != s.session) {
+                        news.push(News::Session { pad: false, session: s.session });
+                        self.params.clear();
+                        // Reinício no chão: voo novo. Em voo, guarda o que se sabe.
+                        if !State::from_u8(s.state).is_some_and(|s| matches!(s, State::Boot | State::Ground)) || self.liftoff_ms.is_none() {
+                            self.seen.clear();
+                        }
+                    }
+                    self.status = Some(s);
+                }
+            }
+            id::NAV => {
+                if let Some(n) = Nav::decode(b) {
+                    self.on_nav(n, now);
+                }
+            }
+            id::EVENT => {
+                if let Some(e) = Event::decode(b)
+                    && !self.seen.contains(&(e.n, e.t_ms))
+                {
+                    self.seen.push((e.n, e.t_ms));
+                    news.push(News::Event(self.on_event(&e, now)));
+                }
+            }
+            id::PARAM => {
+                if let Some(p) = Param::decode(b) {
+                    self.params.insert(p.name.to_string(), p.value);
+                    news.push(News::Param { name: p.name.to_string(), value: p.value, index: p.index, count: p.count });
+                }
+            }
+            id::ENV => self.env = Env::decode(b).or(self.env),
+            id::SPACE => self.space = Space::decode(b).or(self.space),
+            id::ORBIT => {
+                if let Some(o) = Orbit::decode(b)
+                    && self.orbit != Some(o)
+                {
+                    self.orbit = Some(o);
+                    news.push(News::Orbit);
+                }
+            }
+            _ => {}
+        }
+        news
+    }
+
+    fn on_event(&mut self, e: &Event, now: u64) -> EventView {
+        let code = EventCode::from_u8(e.code);
+        match code {
+            Some(EventCode::Armed) => {
+                // Voo novo: limpa o anterior.
+                self.events.clear();
+                self.track.clear();
+                self.drift.clear();
+                self.liftoff_ms = None;
+                self.landed_ms = None;
+            }
+            Some(EventCode::Liftoff) => self.liftoff_ms = Some(e.t_ms),
+            Some(EventCode::Landed) => self.landed_ms = Some(e.t_ms),
+            _ => {}
+        }
+        let v = EventView {
+            n: e.n,
+            t_ms: e.t_ms,
+            t: self.liftoff_ms.map(|t0| (e.t_ms as f64 - t0 as f64) / 1000.0),
+            code: code.map_or_else(|| format!("{}", e.code), |c| c.name().into()),
+            arg: e.arg,
+            alt: e.alt,
+            vz: e.vz,
+            at: now,
+        };
+        self.events.push(v.clone());
+        if self.events.len() > 200 {
+            self.events.remove(0);
+        }
+        v
+    }
+
+    fn on_nav(&mut self, n: Nav, now: u64) {
+        if n.fix >= 2 {
+            self.last_fix = Some((n.lat, n.lon, n.alt_msl, now));
+        }
+        let st = self.state();
+        let hanging = matches!(st, Some(State::Ascent | State::Descent | State::Drogue | State::Main));
+        if hanging && n.fix >= 3 {
+            let e = self.drift.entry((n.alt / 250.0).floor() as i32).or_default();
+            // Média que esquece devagar: a descida atualiza o que a subida mediu.
+            let k = 1.0 / (e.2 + 1.0).min(20.0);
+            *e = (e.0 + (n.ve as f64 - e.0) * k, e.1 + (n.vn as f64 - e.1) * k, e.2 + 1.0);
+        }
+        self.sink += (n.vz as f64 - self.sink) * 0.1;
+        if self.liftoff_ms.is_some() || self.in_flight() {
+            let t = n.t_ms as f64 / 1000.0;
+            // Um ponto por pacote na subida; depois basta 1 por segundo.
+            let every = if matches!(st, Some(State::Boost | State::Coast)) { 0.0 } else { 1.0 };
+            let have_pos = n.fix >= 2;
+            let (lat, lon) = if have_pos { (n.lat, n.lon) } else { self.last_fix.map_or((0.0, 0.0), |f| (f.0, f.1)) };
+            if self.track.last().is_none_or(|p| t - p.0 >= every || t < p.0) && self.landed_ms.is_none() {
+                self.track.push(TrackPoint(t, lat, lon, n.alt, n.vz));
+                if self.track.len() > MAX_TRACK {
+                    // Metade da resolução, o voo inteiro.
+                    let mut i = 0;
+                    self.track.retain(|_| {
+                        i += 1;
+                        i % 2 == 0
+                    });
+                }
+            }
+        }
+        self.nav = Some(n);
+    }
+
+    /// Frase NMEA de um rastreador simples (GGA dá posição e altitude; RMC, a velocidade).
+    pub fn on_nmea(&mut self, s: &str, site: Option<Site>, now: u64) -> bool {
+        let f: Vec<&str> = s.split(',').collect();
+        let coord = |v: &str, h: &str| -> Option<f64> {
+            let dot = v.find('.').unwrap_or(v.len());
+            let deg: f64 = v.get(..dot.checked_sub(2)?)?.parse().ok()?;
+            let min: f64 = v.get(dot - 2..)?.parse().ok()?;
+            let d = deg + min / 60.0;
+            Some(if matches!(h, "S" | "W") { -d } else { d })
+        };
+        let kind = f[0].get(2..).unwrap_or("");
+        // Só assume o rastreador quando não há computador de bordo falando.
+        if self.status.is_some() && self.connected() && !self.tracker {
+            return false;
+        }
+        let mut n = self.nav.unwrap_or_default();
+        match kind {
+            "GGA" if f.len() > 9 => {
+                let q: u8 = f[6].parse().unwrap_or(0);
+                let (Some(lat), Some(lon)) = (coord(f[2], f[3]), coord(f[4], f[5])) else { return false };
+                let alt: f32 = f[9].parse().unwrap_or(0.0);
+                let t = (now % 86_400_000) as u32;
+                let dt = t.saturating_sub(n.t_ms) as f32 / 1000.0;
+                let rel = alt - site.map_or(0.0, |s| s.elev as f32);
+                n.vz = if self.tracker && (0.2..10.0).contains(&dt) { n.vz + ((rel - n.alt) / dt - n.vz) * 0.4 } else { 0.0 };
+                (n.lat, n.lon, n.alt_msl, n.alt, n.t_ms) = (lat, lon, alt, rel, t);
+                n.sats = f[7].parse().unwrap_or(0);
+                n.fix = if q > 0 { 3 } else { 0 };
+            }
+            "RMC" if f.len() > 8 => {
+                let v = f[7].parse::<f32>().unwrap_or(0.0) * 0.514_444;
+                let c = f[8].parse::<f32>().unwrap_or(0.0).to_radians();
+                (n.vn, n.ve) = (v * c.cos(), v * c.sin());
+            }
+            _ => return false,
+        }
+        self.tracker = true;
+        self.heard = Some(Instant::now());
+        self.on_nav(n, now);
+        true
+    }
+
+    /// Vento medido em voo, completado por cima e por baixo com o previsto.
+    pub fn wind(&self, planned: &[WindLayer]) -> Vec<WindLayer> {
+        let mut w: Vec<WindLayer> = self
+            .drift
+            .iter()
+            .filter(|(_, d)| d.2 >= 3.0)
+            .map(|(bin, (e, n, _))| WindLayer { alt: (*bin as f64 + 0.5) * 250.0, speed: e.hypot(*n), from: (-e).atan2(-n).to_degrees().rem_euclid(360.0) })
+            .filter(|l| l.alt > 0.0)
+            .collect();
+        let (lo, hi) = (w.first().map_or(f64::MAX, |l| l.alt), w.last().map_or(f64::MIN, |l| l.alt));
+        w.extend(planned.iter().filter(|l| l.alt < lo - 100.0 || l.alt > hi + 100.0));
+        w.sort_by(|a, b| a.alt.total_cmp(&b.alt));
+        w
+    }
+
+    pub fn landing(&self, site: Site, p: &Profile, planned: &[WindLayer]) -> Option<((f64, f64), f64)> {
+        let n = self.nav?;
+        let st = self.state();
+        let falling = matches!(st, Some(State::Drogue | State::Main | State::Descent)) || (self.tracker && self.sink < -1.5);
+        if !falling || self.landed_ms.is_some() || n.alt < 5.0 {
+            return None;
+        }
+        let (lat, lon, _, _) = self.last_fix?;
+        let main = (st == Some(State::Drogue) && p.kind == Kind::Rocket).then(|| {
+            let last = p.rocket.stages.last();
+            let mass = p.rocket.payload_kg + last.map_or(0.0, |s| s.dry_kg + s.motor.total_kg - s.motor.propellant_kg);
+            let at = self.params.get("MAIN_ALT").map_or(p.recovery.main_alt, |v| *v as f64);
+            (at, terminal(mass, p.rocket.main.cda(), site.elev))
+        });
+        Some(predict_landing((lat, lon), n.alt as f64, self.sink.min(-1.0), site.elev, &self.wind(planned), main))
+    }
+
+    pub fn onboard_sat(&self) -> Option<Sat> {
+        let (a, b) = tle_from_orbit(&self.orbit?);
+        Sat::from_tle("", &a, &b).ok()
+    }
+
+    /// Azimute, elevação e distância (m) da antena da estação até o veículo.
+    pub fn look(&self, site: Site) -> Option<(f64, f64, f64)> {
+        let (lat, lon, alt, _) = self.last_fix?;
+        Some(geo::look((site.lat, site.lon, site.elev), (lat, lon, alt as f64)))
+    }
+
+    pub fn view(&self, site: Option<Site>, p: &Profile, planned: &[WindLayer]) -> Value {
+        let s = self.status.unwrap_or_default();
+        let n = self.nav.unwrap_or_default();
+        let h = self.has(flag::ARMED);
+        let d = |b: u8| s.deploy & b != 0;
+        let (rx, lost) = self.window.iter().fold((0, 0), |a, w| (a.0 + w.1, a.1 + w.2));
+        let pos = self.last_fix.map(|(la, lo, ..)| (la, lo));
+        let away = site.zip(pos).map(|(s, p)| dist_bearing((s.lat, s.lon), p));
+        let look = site.and_then(|s| self.look(s));
+        let land = site.and_then(|s| self.landing(s, p, planned));
+        let msl = if self.nav.is_some() { site.map_or(0.0, |s| s.elev) + n.alt.max(0.0) as f64 } else { 0.0 };
+        let speed = (n.vz as f64).hypot((n.vn as f64).hypot(n.ve as f64));
+        let pad = self.pad.map(|p| {
+            let f = |b: u16| p.flags & b != 0;
+            json!({
+                "connected": self.pad_connected(), "key": f(flag::PAD_KEY), "armed": f(flag::PAD_ARMED), "continuity": f(flag::PAD_CONT), "siren": f(flag::PAD_SIREN),
+                "firing": f(flag::PAD_FIRING), "fired": f(flag::PAD_FIRED), "batt": p.batt_mv as f32 / 1000.0, "wind": finite(p.wind), "wind_dir": p.wind_dir, "gust": finite(p.gust),
+                "temp": finite(p.temp_c), "humidity": p.humidity, "pressure": finite(p.pressure),
+            })
+        });
+        let env = self.env.map(|e| json!({"temp": finite(e.temp_c), "humidity": finite(e.humidity), "uv": finite(e.uv), "radiation": finite(e.radiation), "light": finite(e.light)}));
+        let space = self.space.map(|s| {
+            json!({
+                "soc": s.soc, "sunlit": s.sunlit != 0, "solar_w": s.solar_mw as f32 / 1000.0, "load_w": s.load_mw as f32 / 1000.0,
+                "rates": [s.rate_x as f32 / 100.0, s.rate_y as f32 / 100.0, s.rate_z as f32 / 100.0], "point_err": s.point_err as f32 / 100.0,
+                "wheels": [s.wheel_x, s.wheel_y, s.wheel_z], "stored_kb": s.stored_kb, "sent_kb": s.sent_kb, "panel_c": s.panel_c, "boots": s.boots, "antenna": s.antenna != 0,
+            })
+        });
+        json!({
+            "connected": self.connected(), "known": self.status.is_some() || self.tracker, "tracker": self.tracker,
+            "kind": self.kind(), "state": self.state().map(State::name), "stage": s.stage, "armed": h,
+            "gps": self.has(flag::GPS), "baro": self.has(flag::BARO), "imu": self.has(flag::IMU), "logging": self.has(flag::LOG),
+            "low_batt": self.has(flag::LOW_BATT), "lockout": self.has(flag::LOCKOUT), "buzzer": self.has(flag::BUZZER), "default_key": self.has(flag::DEFAULT_KEY), "payload_on": self.has(flag::PAYLOAD),
+            "deploy": {"drogue_cmd": d(deploy::DROGUE_CMD), "main_cmd": d(deploy::MAIN_CMD), "drogue_ok": d(deploy::DROGUE_OK), "main_ok": d(deploy::MAIN_OK), "drogue_ready": d(deploy::DROGUE_READY), "main_ready": d(deploy::MAIN_READY)},
+            "batt": s.batt_mv as f32 / 1000.0, "current": s.batt_ma as f32 / 1000.0, "temp": s.temp_c, "tc_ok": s.tc_ok, "tc_bad": s.tc_bad,
+            "max_alt": s.max_alt, "max_v": s.max_vel, "max_g": s.max_acc / 9.80665, "fw": format!("{}.{}.{}", s.fw_major, s.fw_minor, s.fw_patch), "params_crc": s.params_crc,
+            "t_ms": n.t_ms, "t_flight": self.flight_time(), "lat": pos.map(|p| p.0), "lon": pos.map(|p| p.1), "alt_msl": n.alt_msl, "alt": n.alt, "vz": n.vz, "vn": n.vn, "ve": n.ve,
+            "speed": speed, "mach": if self.tracker || p.kind == Kind::Spacecraft { Value::Null } else { json!(speed / air(msl).sound) },
+            "acc": n.acc, "g": n.acc.iter().map(|v| v * v).sum::<f32>().sqrt() / 9.80665, "tilt": n.tilt, "tilt_az": n.tilt_az, "roll_rate": n.roll_rate, "pressure": finite(n.pressure), "sats": n.sats, "fix": n.fix,
+            "pos_at": self.last_fix.map(|f| f.3),
+            "dist": away.map(|a| a.0), "bearing": away.map(|a| a.1), "look": look.map(|(az, el, r)| json!({"az": az, "el": el, "range": r})),
+            "landing": land.map(|((la, lo), eta)| json!({"lat": la, "lon": lo, "eta": eta, "dist": site.map(|s| dist_bearing((s.lat, s.lon), (la, lo)).0)})),
+            "loss": if rx + lost > 0 { lost as f64 * 100.0 / (rx + lost) as f64 } else { 0.0 }, "rate": rx as f64 / 5.0, "received": self.received, "lost": self.lost,
+            "pad": pad, "env": env, "space": space,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rastreador_nmea() {
+        let mut v = Vehicle::default();
+        let site = Some(Site { lat: 48.1, lon: 11.5, elev: 500.0 });
+        assert!(v.on_nmea("GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,", site, 1000));
+        let n = v.nav.unwrap();
+        assert!((n.lat - 48.1173).abs() < 1e-4 && (n.lon - 11.51667).abs() < 1e-4 && (n.alt - 45.4).abs() < 0.01);
+        assert!(v.tracker && v.connected() && !v.on_nmea("GPGSV,1,2", site, 1000));
+        assert!(v.on_nmea("GNRMC,123519,A,4807.038,S,01131.000,W,022.4,090.0,230394,,", site, 1000));
+        assert!((v.nav.unwrap().ve - 11.52).abs() < 0.01);
+        assert!(!v.on_nmea("GPGGA,,,,,,0,,,,,,,", site, 1000));
+        assert!(!v.on_nmea("GPGGA,1,4.1,N,1.1,E,1,08,0.9,545.4,M", site, 1000));
+    }
+
+    #[test]
+    fn eventos_repetidos_contam_uma_vez() {
+        let mut v = Vehicle::default();
+        let e = Event { t_ms: 5000, n: 3, code: EventCode::Liftoff as u8, arg: 1, alt: 0.0, vz: 9.0 };
+        let pkt = |seq| Packet::new(false, msg::TM_VEHICLE | id::EVENT, seq, &e.encode()).unwrap();
+        assert_eq!(v.on_packet(&pkt(1), 0).len(), 1);
+        assert_eq!(v.on_packet(&pkt(4), 0).len(), 0);
+        assert_eq!((v.events.len(), v.received, v.lost), (1, 2, 2));
+    }
+
+    #[test]
+    fn vento_medido_na_deriva() {
+        let mut v = Vehicle { status: Some(Status { class: 2, state: State::Ascent as u8, ..Default::default() }), ..Default::default() };
+        for i in 0..200 {
+            v.on_nav(Nav { t_ms: i * 100, alt: i as f32 * 5.0, vz: 5.0, ve: 10.0, fix: 3, sats: 9, ..Default::default() }, 0);
+        }
+        let w = v.wind(&[WindLayer { alt: 10.0, speed: 3.0, from: 0.0 }, WindLayer { alt: 500.0, speed: 3.0, from: 0.0 }, WindLayer { alt: 9000.0, speed: 30.0, from: 0.0 }]);
+        assert_eq!(w.len(), 6, "{w:?}");
+        assert!((w[2].speed - 10.0).abs() < 0.01 && (w[2].from - 270.0).abs() < 0.01);
+        assert_eq!(w[5].alt, 9000.0);
+    }
+}
