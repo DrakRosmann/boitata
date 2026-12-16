@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="ceu" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#10131c"/><stop offset="1" stop-color="#2a2140"/></linearGradient>
+    <linearGradient id="fogo" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#e0421f"/><stop offset="0.55" stop-color="#ff8a3d"/><stop offset="1" stop-color="#ffd27a"/></linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#ceu)"/>
+  <!-- a cobra de fogo: o corpo é a pluma, a cabeça é o foguete -->
+  <path d="M236 820C420 856 470 736 388 660S322 500 470 486s206-70 190-166" fill="none" stroke="url(#fogo)" stroke-width="84" stroke-linecap="round"/>
+  <g transform="translate(672 300) rotate(24)">
+    <path d="M-74 96l-52 62v-96zM74 96l52 62v-96z" fill="#ff8a3d"/>
+    <path d="M0-190C76-112 92-30 82 110H-82C-92-30-76-112 0-190z" fill="#f3efe6"/>
+    <circle cy="-26" r="32" fill="#10131c"/><circle cy="-26" r="15" fill="#ffd27a"/>
+  </g>
+</svg>

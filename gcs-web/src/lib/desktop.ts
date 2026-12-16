@@ -4,6 +4,9 @@
 import { t } from './i18n'
 import { presetName } from './labels'
 
+/** O simulador voa o perfil que está em Planejar. */
+export const MINE = 'meu'
+
 export const isDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 export const FAILS = ['ignition', 'drogue', 'main', 'baro', 'gps', 'continuity', 'radio'] as const
@@ -35,7 +38,7 @@ export const desktop = {
 export function describeLink(c: LinkConfig | null): string {
   if (!c) return t('desconectado')
   switch (c.kind) {
-    case 'simulator': return `${t('Simulador')} · ${presetName(c.preset)}${c.time_scale && c.time_scale > 1 ? ` · ${c.time_scale}×` : ''}`
+    case 'simulator': return `${t('Simulador')} · ${c.preset === MINE ? t('Meu veículo') : presetName(c.preset)}${c.time_scale && c.time_scale > 1 ? ` · ${c.time_scale}×` : ''}`
     case 'serial': return `${t('Rádio')} ${c.port} · ${c.baud}`
     case 'udp': return `UDP ${c.listen}`
     case 'tcp': return `TCP ${c.address}`

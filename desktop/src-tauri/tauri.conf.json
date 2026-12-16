@@ -1,0 +1,55 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Boitata",
+  "mainBinaryName": "boitata",
+  "version": "0.1.0",
+  "identifier": "io.github.drakrosmann.boitata",
+  "build": {
+    "beforeDevCommand": "node scripts/sidecars.mjs && npm --prefix ../gcs-web run dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "node scripts/sidecars.mjs && npm --prefix ../gcs-web run build",
+    "frontendDist": "../../gcs-web/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Boitatá · Estação de solo",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 960,
+        "minHeight": 600,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "Guilherme de Lima Rosman",
+    "copyright": "© 2026 Guilherme de Lima Rosman · MIT",
+    "category": "Utility",
+    "shortDescription": "Estação de solo para foguetes, sondas e naves",
+    "longDescription": "Estação de solo para foguetes, sondas em balão e CubeSats: contagem com critérios, telemetria, previsão de voo e de pouso, recuperação, passagens e Doppler. Conecta por rádio serial, UDP ou TCP, ou ao veículo simulado embutido.",
+    "homepage": "https://github.com/DrakRosmann/boitata",
+    "license": "MIT",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": ["binaries/boitata-bridge", "binaries/fake-vehicle"],
+    "linux": {
+      "deb": { "depends": ["libudev1"] },
+      "rpm": { "depends": ["systemd-libs"] }
+    },
+    "windows": {
+      "nsis": { "languages": ["PortugueseBR", "English"], "displayLanguageSelector": false }
+    }
+  }
+}

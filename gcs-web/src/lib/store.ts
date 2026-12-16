@@ -2,7 +2,7 @@
 // lembra. As telas assinam canais e só redesenham quando o canal delas muda.
 
 import { useSyncExternalStore } from 'react'
-import { describeLink, desktop, isDesktop, saveLink, savedLink, type LinkConfig, type LinkStatus } from './desktop'
+import { describeLink, desktop, isDesktop, MINE, saveLink, savedLink, type LinkConfig, type LinkStatus } from './desktop'
 import type { Sample } from './export'
 import { getLang, setLang, t as tr, type Lang } from './i18n'
 import { bridgeError, cmdName, eventLevel, eventName, holdReason, reasonName, resultName } from './labels'
@@ -119,6 +119,7 @@ class Station {
   private poll = 0
   private spoken = 0
   private holdSaid = ''
+  private seed: string | null = null
   private geo: number | null = null
 
   emit(...chs: Channel[]) {
@@ -243,6 +244,7 @@ class Station {
     switch (m.type) {
       case 'hello':
         this.hello = m
+        this.seed = this.link?.config?.kind === 'simulator' ? this.link.config.preset : null
         this.emit('conn')
         break
       case 'telemetry':
@@ -250,6 +252,16 @@ class Station {
         break
       case 'station': {
         this.station = m
+        if (this.seed) {
+          // Simulador do app: a cópia de treino recebe o veículo escolhido e um local.
+          const p = this.seed === MINE ? undefined : this.hello?.presets.find((x) => x.id === this.seed)?.profile
+          this.seed = null
+          const site = m.site ?? { lat: -2.3733, lon: -44.3964, elev: 40 }
+          if (p || !m.site) {
+            this.config({ site, ...(p ? { profile: p } : {}) })
+            break
+          }
+        }
         if (!m.site && this.view === 'launch') this.view = 'plan'
         this.emit('station', 'ui')
         break

@@ -554,3 +554,4 @@ textarea.lines { resize: vertical; line-height: 1.6; display: block; }
 }
 .scard > b small { display: inline; margin: 0 0 0 4px; } .scard h4, .pnav .ph { text-transform: none; letter-spacing: 0; font-size: 12.5px; }
 .lp .rp-h .tag { margin-left: auto; }
+.nomap { position: absolute; left: 50%; top: 45%; transform: translate(-50%, -50%); max-width: 300px; text-align: center; color: #d5dae1; }

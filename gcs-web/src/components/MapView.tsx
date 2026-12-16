@@ -1,6 +1,6 @@
 // Mapa: rampa, trajeto, pouso previsto, dispersão do plano e órbita.
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { addProtocol, Map as MlMap, Marker, setWorkerUrl, type GeoJSONSource } from 'maplibre-gl'
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
 import 'maplibre-gl/dist/maplibre-gl.css'
@@ -38,26 +38,34 @@ const SAT = '<svg viewBox="0 0 24 24"><rect x="9.500" y="9" width="5" height="6"
 export function MapView() {
   const box = useRef<HTMLDivElement>(null)
   const draw = useRef<{ vehicle: () => void; track: () => void; plan: () => void; orbit: () => void; site: () => void } | null>(null)
+  const [broken, setBroken] = useState(false)
   useChannels('ui')
 
   useEffect(() => {
     setupTiles(station.settings.tileUrl, station.settings.keepTiles)
     setupGlyphs()
     const site = station.station?.site
-    const map = new MlMap({
-      container: box.current!,
-      style: {
-        version: 8,
-        glyphs: 'boitata-glyphs://{fontstack}/{range}',
-        sources: { sat: { type: 'raster', tiles: [PROTOCOL_URL], tileSize: 256, maxzoom: 19, attribution: station.settings.tileAttribution } },
-        layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#1a2230' } }, { id: 'sat', type: 'raster', source: 'sat' }],
-      },
-      center: site ? [site.lon, site.lat] : [-44.3964, -2.3733],
-      zoom: site ? 14 : 4,
-      dragRotate: false,
-      pitchWithRotate: false,
-      attributionControl: { compact: true },
-    })
+    // Sem WebGL (driver ruim, máquina virtual) o MapLibre lança um erro: a estação continua sem mapa.
+    let map: MlMap
+    try {
+      map = new MlMap({
+        container: box.current!,
+        style: {
+          version: 8,
+          glyphs: 'boitata-glyphs://{fontstack}/{range}',
+          sources: { sat: { type: 'raster', tiles: [PROTOCOL_URL], tileSize: 256, maxzoom: 19, attribution: station.settings.tileAttribution } },
+          layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#1a2230' } }, { id: 'sat', type: 'raster', source: 'sat' }],
+        },
+        center: site ? [site.lon, site.lat] : [-44.3964, -2.3733],
+        zoom: site ? 14 : 4,
+        dragRotate: false,
+        pitchWithRotate: false,
+        attributionControl: { compact: true },
+      })
+    } catch {
+      setBroken(true)
+      return
+    }
     map.touchZoomRotate.disableRotation()
     const veh = new Marker({ element: el('veh-marker', `<div class="ring"></div><div class="glyph">${ROCKET}</div><div class="lbl"></div>`) })
     const pad = new Marker({ element: el('pad-marker', '<i></i>'), draggable: false })
@@ -196,6 +204,7 @@ export function MapView() {
   return (
     <>
       <div className={`map ${station.view}`} ref={box} />
+      {broken && <div className="nomap">{tr('Mapa indisponível: este computador está sem WebGL. O resto da estação funciona.')}</div>}
       <Redraw draw={draw} />
     </>
   )

@@ -2,7 +2,7 @@
 // A escolha fica salva e volta ao abrir o app (menos o simulador e a reprodução).
 
 import { useEffect, useRef, useState } from 'react'
-import { desktop, FAILS, savedLink, type FlightLog, type LinkConfig, type PortInfo } from '../lib/desktop'
+import { desktop, FAILS, MINE, savedLink, type FlightLog, type LinkConfig, type PortInfo } from '../lib/desktop'
 import { dateTime } from '../lib/format'
 import { t as tr, tk } from '../lib/i18n'
 import { PRESET } from '../lib/labels'
@@ -32,7 +32,7 @@ export function ConnectDialog() {
   const [baud, setBaud] = useState(last?.kind === 'serial' ? last.baud : 57600)
   const [listen, setListen] = useState(last?.kind === 'udp' ? last.listen : '0.0.0.0:14650')
   const [address, setAddress] = useState(last?.kind === 'tcp' ? last.address : '127.0.0.1:5770')
-  const [preset, setPreset] = useState(last?.kind === 'simulator' ? last.preset : 'alta_potencia')
+  const [preset, setPreset] = useState(last?.kind === 'simulator' ? last.preset : MINE)
   const [scale, setScale] = useState(last?.kind === 'simulator' ? last.time_scale ?? 1 : 1)
   const [fail, setFail] = useState<string[]>([])
   const [showLog, setShowLog] = useState(false)
@@ -67,12 +67,12 @@ export function ConnectDialog() {
           {kind === 'simulator' && (
             <>
               <div className="cx-row2">
-                <label className="field-inline">{tr('Veículo')}<select value={preset} onChange={(e) => setPreset(e.target.value)}>{Object.entries(PRESET).map(([id, n]) => <option key={id} value={id}>{tr(n)}</option>)}</select></label>
+                <label className="field-inline">{tr('Veículo')}<select value={preset} onChange={(e) => setPreset(e.target.value)}><option value={MINE}>{tr('O meu, como está em Planejar')}</option>{Object.entries(PRESET).map(([id, n]) => <option key={id} value={id}>{tr(n)}</option>)}</select></label>
                 <label className="field-inline">{tr('Aceleração do tempo')}<select value={scale} onChange={(e) => setScale(+e.target.value)}>{[1, 2, 5, 10, 20, 60].map((x) => <option key={x} value={x}>{x === 1 ? tr('Tempo real') : `${x}×`}</option>)}</select></label>
               </div>
               <div className="field-inline">{tr('Falhas para treinar')}</div>
               <div className="brow">{FAILS.map((f) => <button key={f} type="button" aria-pressed={fail.includes(f)} className={`chip ${fail.includes(f) ? 'on' : ''}`} onClick={() => setFail(fail.includes(f) ? fail.filter((x) => x !== f) : [...fail, f])}>{tr(FAIL_NAME[f])}</button>)}</div>
-              <p className="hint">{tr('O veículo simulado roda o mesmo programa do computador de bordo. A física é a de um ponto com arrasto: serve para treinar e testar, não para certificar um projeto.')}</p>
+              <p className="hint">{tr('O veículo simulado roda o mesmo programa do computador de bordo. A física é a de um ponto com arrasto: serve para treinar e testar, não para certificar um projeto. O treino usa uma cópia da sua configuração e um diário à parte.')}</p>
             </>
           )}
           {kind === 'serial' && (
