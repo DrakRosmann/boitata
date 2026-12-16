@@ -1,18 +1,23 @@
 //! Mundo simulado: transforma a física em leituras de sensores para o computador de voo.
 
+use crate::astro;
+use crate::mission::{Mission, Status};
 use crate::physics::*;
 use crate::planner::Site;
 use crate::profile::*;
+use crate::simctl::{MissionState, SimState};
 use crate::{geo, now_ms, orbit, Rng};
 use boitata_core::auth::Key;
 use boitata_core::fc::{FlightComputer, Gps, Outputs, Sensors, TxQueue};
 use boitata_core::log::{Medium, Recorder, BLOCK, WORD};
-use boitata_core::msg::{self, Class, Env, Space as SpaceTm, State};
+use boitata_core::msg::{self, Class, Env, Space as SpaceTm, State, Trajectory};
 use boitata_core::pad::{PadInputs, PadOutputs};
 use boitata_core::resume::{Snapshot, SIZE};
 use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
 pub enum Fail {
     /// O ignitor queima e o motor não acende.
     Ignition,
@@ -30,6 +35,25 @@ pub enum Fail {
     Radio,
     /// O computador de bordo reinicia no meio da subida.
     Reset,
+    /// Lançador: um dos motores do primeiro estágio apaga.
+    Engine,
+    /// Lançador: o segundo estágio não acende.
+    SecondStage,
+    /// Nave: a próxima queima grande para no meio.
+    Burn,
+}
+
+impl Fail {
+    /// As que fazem sentido para cada tipo de veículo.
+    pub fn of(p: &Profile) -> Vec<Fail> {
+        use Fail::*;
+        match p.kind {
+            Kind::Rocket => vec![Ignition, Drogue, Main, Baro, Gps, Continuity, Radio, Reset],
+            Kind::Probe => vec![Baro, Gps, Radio, Reset],
+            Kind::Spacecraft if p.space.launcher.is_some() => vec![Ignition, Continuity, Radio, Engine, SecondStage, Burn],
+            Kind::Spacecraft => vec![Burn],
+        }
+    }
 }
 
 pub struct Config {
@@ -45,6 +69,10 @@ pub struct Config {
     /// Pacotes perdidos no rádio, %.
     pub loss: f64,
     pub seed: u64,
+    /// Nave com lançador: já começa em órbita, sem a subida.
+    pub in_orbit: bool,
+    /// Hora em que o mundo simulado começa, ms Unix (`None` = agora).
+    pub date: Option<f64>,
 }
 
 /// Atitude do corpo simulado, para os giroscópios.
@@ -88,7 +116,10 @@ struct Balloon3 {
     burst_alt: f64,
 }
 
+/// A nave: a missão (`mission`) e os sistemas de bordo.
 struct Craft {
+    m: Mission,
+    network: bool,
     look: f64,
     soc: f64,
     rates: V3,
@@ -97,8 +128,8 @@ struct Craft {
     stored: f64,
     sent: f64,
     mode: State,
-    sat: orbit::Sat,
-    orbit: msg::Orbit,
+    /// Elementos de onde ela partiu, enquanto valem.
+    orbit: Option<msg::Orbit>,
 }
 
 enum World {
@@ -121,21 +152,25 @@ pub struct Sim {
     batt: f64,
     gps_next: f64,
     gust: f64,
-    start_ms: u64,
+    start: f64,
     last: Outputs,
     state: State,
+}
+
+/// Vento em altura a partir do vento no chão: mais forte e girando um pouco, como costuma ser.
+pub fn layers((from, speed): (f64, f64)) -> Vec<WindLayer> {
+    [(10.0, 1.0, 0.0), (500.0, 1.6, 8.0), (1500.0, 2.0, 15.0), (5000.0, 2.6, 25.0), (12_000.0, 4.0, 35.0), (20_000.0, 1.5, 60.0), (35_000.0, 2.0, 90.0)]
+        .iter()
+        .map(|(alt, k, d)| WindLayer { alt: *alt, speed: speed * k, from: (from + d).rem_euclid(360.0) })
+        .collect()
 }
 
 impl Sim {
     pub fn new(a: Config, p: Profile) -> anyhow::Result<Sim> {
         let site = a.site;
-        let (from, speed) = a.wind;
+        let start = a.date.unwrap_or(now_ms() as f64);
         let (tilt, az) = a.rail;
-        // Mais forte e girando um pouco com a altura, como costuma ser.
-        let wind: Vec<WindLayer> = [(10.0, 1.0, 0.0), (500.0, 1.6, 8.0), (1500.0, 2.0, 15.0), (5000.0, 2.6, 25.0), (12_000.0, 4.0, 35.0), (20_000.0, 1.5, 60.0), (35_000.0, 2.0, 90.0)]
-            .iter()
-            .map(|(alt, k, d)| WindLayer { alt: *alt, speed: speed * k, from: from + d })
-            .collect();
+        let wind = layers(a.wind);
         let world = match p.kind {
             Kind::Rocket => {
                 let big = p.rocket.stages[0].diameter_m > 0.3;
@@ -147,15 +182,21 @@ impl Sim {
             }
             Kind::Probe => World::Balloon(Balloon3 { pos: [0.0; 3], vel: [0.0; 3], up: true, flying: false, landed: false, burst_alt: p.balloon.burst_alt }),
             Kind::Spacecraft => {
-                // Órbita que passa quase em cima da estação daqui a uns 5 min, para começar em visada.
-                let now = now_ms();
-                let o = orbit::parking_over(&p.space.parking, (site.lat, site.lon), now);
-                let (l1, l2) = orbit::tle_from_orbit(&o);
-                let sat = orbit::Sat::from_tle("Simulada", &l1, &l2).map_err(anyhow::Error::msg)?;
-                World::Space(Box::new(Craft { look: -90.0, soc: 78.0, rates: [3.2, -2.1, 4.0], wheels: [0.0; 3], err: 90.0, stored: 48_000.0, sent: 0.0, mode: State::Detumble, sat, orbit: o }))
+                let (m, orbit) = match p.space.launcher.as_ref().filter(|_| !a.in_orbit) {
+                    Some(l) => (Mission::launch(&p.space, l, site, start + 600_000.0), None),
+                    None => {
+                        // Órbita que passa quase em cima da estação daqui a uns 5 min, para começar em visada.
+                        let o = orbit::parking_over(&p.space.parking, (site.lat, site.lon), start as u64);
+                        let (l1, l2) = orbit::tle_from_orbit(&o);
+                        let (r, v) = orbit::Sat::from_tle("Simulada", &l1, &l2).ok().and_then(|s| s.teme(start)).ok_or_else(|| anyhow::anyhow!("órbita inicial impossível"))?;
+                        (Mission::orbiting(&p.space, astro::State { r, v }, start), Some(o))
+                    }
+                };
+                let network = orbit.is_none();
+                World::Space(Box::new(Craft { m, network, look: -90.0, soc: 78.0, rates: [3.2, -2.1, 4.0], wheels: [0.0; 3], err: 90.0, stored: 48_000.0, sent: 0.0, mode: State::Detumble, orbit }))
             }
         };
-        Ok(Sim { rng: Rng::new(a.seed), batt: if p.kind == Kind::Spacecraft { 8.0 } else { 8.3 }, a, p, site, wind, world, t: 0.0, armed_at: None, fire_at: None, opened: [false; 2], gps_next: 0.0, gust: 0.0, start_ms: now_ms(), last: Outputs::default(), state: State::Boot })
+        Ok(Sim { rng: Rng::new(a.seed), batt: 8.3, a, p, site, wind, world, t: 0.0, armed_at: None, fire_at: None, opened: [false; 2], gps_next: 0.0, gust: 0.0, start, last: Outputs::default(), state: State::Boot })
     }
 
     pub fn fails(&self, f: Fail) -> bool {
@@ -169,7 +210,7 @@ impl Sim {
         match &self.world {
             World::Rocket(f, _) => (f.pos[2], f.vel[2]),
             World::Balloon(b) => (b.pos[2], b.vel[2]),
-            World::Space(_) => (0.0, 0.0),
+            World::Space(c) => (c.m.ascent.as_ref().map_or(0.0, |a| a.place().2 * 1000.0 - self.site.elev), 0.0),
         }
     }
 
@@ -194,7 +235,7 @@ impl Sim {
     pub fn pad_inputs(&self) -> PadInputs {
         let (from, speed) = self.a.wind;
         PadInputs {
-            t_ms: (self.t * 1000.0) as u32,
+            t_ms: clock32(self.t),
             key: true,
             continuity: !self.fails(Fail::Continuity) && self.fire_at.is_none(),
             batt_v: 12.6,
@@ -221,7 +262,7 @@ impl Sim {
         self.gust += (self.rng.gauss() * 0.8 - self.gust) * dt * 0.5;
         self.batt -= dt * 2e-5;
         let n = |r: &mut Rng, s: f64| r.gauss() * s;
-        let mut s = Sensors { t_ms: (t * 1000.0) as u32, batt_v: (self.batt + n(&mut self.rng, 0.01)) as f32, batt_a: 0.18, ready: [!self.opened[0], !self.opened[1]], opened: self.opened, ..Default::default() };
+        let mut s = Sensors { t_ms: clock32(t), batt_v: (self.batt + n(&mut self.rng, 0.01)) as f32, batt_a: 0.18, ready: [!self.opened[0], !self.opened[1]], opened: self.opened, ..Default::default() };
         // A chave de confirmação e o paraquedas vêm depois do pulso.
         for (ch, f) in [(0, Fail::Drogue), (1, Fail::Main)] {
             if self.last.deploy[ch] && !self.fails(f) {
@@ -295,29 +336,67 @@ impl Sim {
                 (b.pos, b.vel, [9.8, 0.5 * w.sin(), 0.5 * w.cos()], [0.2, 0.05 * w.cos(), 0.05 * w.sin()])
             }
             World::Space(c) => {
-                let ms = self.start_ms + (t * 1000.0) as u64;
-                let site = (self.site.lat, self.site.lon, self.site.elev);
-                let lit = c.sat.sunlit(ms).unwrap_or(true);
-                if let Some(l) = c.sat.look(site, ms as f64) {
-                    c.look = l.el;
+                if self.fire_at.is_some_and(|x| t - x > 0.25 && !self.a.fail.contains(&Fail::Ignition)) || (self.a.no_pad_box && auto) {
+                    c.m.ignite();
                 }
+                if let Some(a) = &mut c.m.ascent {
+                    a.engine_out = self.a.fail.contains(&Fail::Engine);
+                    a.no_second = self.a.fail.contains(&Fail::SecondStage);
+                }
+                // A missão anda quanto dá: para na hora de cada queima.
+                let used = c.m.step(dt);
+                self.t += used - dt;
+                s.t_ms = clock32(self.t);
+                let dt = used;
+                let (ms, st) = (c.m.ms, c.m.s);
+                c.look = orbit::look_from((self.site.lat, self.site.lon, self.site.elev), st.r, st.v, ms).el;
+                let mass = c.m.ascent.as_ref().map_or_else(|| c.m.craft.mass(), |a| a.mass());
+                let prop = c.m.ascent.as_ref().map_or_else(|| c.m.craft.prop(), |a| a.prop);
+                let stage = c.m.ascent.as_ref().map_or(c.m.craft.stage, |a| a.stage) as u8 + 1;
+                s.trajectory = Some(Trajectory {
+                    epoch_ms: ms as u64, x: st.r[0], y: st.r[1], z: st.r[2], vx: st.v[0], vy: st.v[1], vz: st.v[2],
+                    thrust_n: c.m.thrust as f32, prop_kg: prop as f32, mass_kg: mass as f32, stage,
+                });
+                let (r, v) = orbit::ecef(st.r, st.v, ms);
+                let (lat, lon, alt) = orbit::geodetic(r);
+                if t >= self.gps_next || t < self.gps_next - 2.0 {
+                    self.gps_next = t + if c.m.separated() { 1.0 } else { 0.2 };
+                    let (sa, ca) = lat.to_radians().sin_cos();
+                    let (so, co) = lon.to_radians().sin_cos();
+                    let vel = |d: V3| (dot(v, d) * 1000.0) as f32;
+                    s.gps = Some(Gps { lat, lon, alt_msl: (alt * 1000.0) as f32, vn: vel([-sa * co, -sa * so, ca]), ve: vel([-so, co, 0.0]), vu: vel([ca * co, ca * so, sa]), sats: if alt < 3000.0 { 11 } else { 5 }, fix: 3 });
+                }
+                if let Some(a) = &c.m.ascent {
+                    let along = dot(a.felt, a.nose);
+                    let side = norm(sub(a.felt, scale(a.nose, along)));
+                    s.acc = Some([along, side, 0.0].map(|v| (v + self.rng.gauss() * 0.08) as f32));
+                    s.gyro = Some([0.0, 0.004, 0.0].map(|v: f64| (v + self.rng.gauss() * 0.001) as f32));
+                    s.pressure = Some((air(alt * 1000.0).p + self.rng.gauss() * 3.0) as f32);
+                    s.temp_c = 24.0;
+                    s.fairing = !a.fairing;
+                    return s;
+                }
+                s.separated = true;
+                let lit = orbit::sunlit(st.r, ms);
                 let load = match c.mode {
                     State::Safe => 1400.0,
                     State::Science => 5200.0,
                     State::Downlink => 6800.0,
                     _ => 2600.0,
                 };
-                let settle = if c.mode == State::Detumble { 18.0 } else { 40.0 };
+                let ease = |settle: f64| 1.0 - (-dt / settle).exp();
                 for i in 0..3 {
-                    c.rates[i] += (0.004 * self.rng.gauss() - c.rates[i]) * dt / settle;
-                    c.wheels[i] = (c.wheels[i] + (c.rates[i] * 40.0 + self.rng.gauss()) * dt).clamp(-6000.0, 6000.0);
+                    c.rates[i] += (0.004 * self.rng.gauss() - c.rates[i]) * ease(if c.mode == State::Detumble { 18.0 } else { 40.0 });
+                    c.wheels[i] = (c.wheels[i] + (c.rates[i] * 40.0 + self.rng.gauss()) * dt.min(60.0)).clamp(-6000.0, 6000.0);
                 }
                 let spinning = norm(c.rates) > 0.5;
-                c.err += (if spinning { 60.0 } else { 0.12 } - c.err) * dt / 15.0;
+                c.err += (if spinning { 60.0 } else { 0.12 } - c.err) * ease(15.0);
                 let solar = if lit { 8200.0 * if spinning { 0.45 } else { 0.95 } + 60.0 * self.rng.gauss() } else { 0.0 };
-                c.soc = (c.soc + (solar - load) * dt / 3600.0 / 40_000.0 * 100.0).clamp(0.0, 100.0);
+                // Passos maiores que um eclipse: vale a média da volta.
+                let gain = if dt > 600.0 { 5000.0 } else { solar };
+                c.soc = (c.soc + (gain - load) * dt / 3600.0 / 40_000.0 * 100.0).clamp(0.0, 100.0);
                 if c.mode == State::Science {
-                    c.stored += 220.0 * dt;
+                    c.stored = (c.stored + 220.0 * dt).min(32e6);
                 }
                 if c.mode == State::Downlink && c.look > 0.0 {
                     let d = (120.0 * dt).min(c.stored);
@@ -330,15 +409,13 @@ impl Sim {
                     point_err: (c.err * 100.0) as u16, wheel_x: c.wheels[0] as i16, wheel_y: c.wheels[1] as i16, wheel_z: c.wheels[2] as i16,
                     stored_kb: c.stored as u32, sent_kb: c.sent as u32, panel_c: if lit { 48 } else { -22 }, boots: 3, antenna: 1,
                 });
-                s.orbit = Some(c.orbit);
+                if c.m.burning() {
+                    // Mudou de órbita: os elementos da partida já não valem.
+                    c.orbit = None;
+                }
+                s.orbit = c.orbit;
                 s.batt_v = (6.6 + c.soc / 100.0 * 1.7) as f32;
                 s.temp_c = 21.0;
-                if t >= self.gps_next
-                    && let Some((lat, lon, alt)) = c.sat.subpoint(ms)
-                {
-                    self.gps_next = t + 1.0;
-                    s.gps = Some(Gps { lat, lon, alt_msl: (alt * 1000.0) as f32, sats: 9, fix: 3, ..Default::default() });
-                }
                 return s;
             }
         };
@@ -364,17 +441,91 @@ impl Sim {
         s
     }
 
+    // ---------- controles do treino ----------
+
+    pub fn mission(&self) -> Option<&Mission> {
+        if let World::Space(c) = &self.world { Some(&c.m) } else { None }
+    }
+    pub fn mission_mut(&mut self) -> Option<&mut Mission> {
+        if let World::Space(c) = &mut self.world { Some(&mut c.m) } else { None }
+    }
+    pub fn set_wind(&mut self, from: f64, speed: f64) {
+        self.a.wind = (from.rem_euclid(360.0), speed.clamp(0.0, 40.0));
+        self.wind = layers(self.a.wind);
+        if let World::Rocket(f, _) = &mut self.world {
+            f.wind = self.wind.clone();
+        }
+    }
+    pub fn set_fails(&mut self, f: Vec<Fail>) {
+        self.a.fail = f;
+        let on = self.fails(Fail::Burn);
+        if let Some(m) = self.mission_mut() {
+            m.cutoff = on;
+        }
+    }
+    pub fn set_network(&mut self, on: bool) {
+        if let World::Space(c) = &mut self.world {
+            c.network = on;
+        }
+    }
+    /// Hora no mundo simulado, ms Unix.
+    pub fn epoch(&self) -> f64 {
+        self.mission().map_or(self.start + self.t * 1000.0, |m| m.ms)
+    }
+    /// Segundos simulados por segundo, do pedido (`0` = automático) ao que dá agora.
+    pub fn rate(&self, asked: f64) -> f64 {
+        match self.mission() {
+            Some(m) if asked <= 0.0 => m.pace(),
+            Some(m) => asked.min(m.cap()),
+            None => if asked <= 0.0 { 1.0 } else { asked.clamp(1.0, 60.0) },
+        }
+    }
+    pub fn view(&self) -> SimState {
+        let mission = if let World::Space(c) = &self.world {
+            let m = &c.m;
+            let (t0, s) = m.origin;
+            let plan = (!m.nodes.is_empty()).then(|| FlightPlan { t0, r: s.r, v: s.v, nodes: m.nodes.clone() });
+            let status = match m.status {
+                Status::Pad => "pad",
+                Status::Climb => "climb",
+                Status::Cruise => "cruise",
+                Status::Done => "done",
+                Status::Failed => "failed",
+            };
+            Some(MissionState { status: status.into(), autopilot: m.auto, network: c.network, contact: self.contact(), burning: m.burning(), window: m.window, next: m.next(), dv: m.craft.dv(), rev: m.rev, plan })
+        } else {
+            None
+        };
+        SimState { epoch: self.epoch(), fails: self.a.fail.clone(), wind: self.a.wind, mission, ..Default::default() }
+    }
+
+    /// Em visada de alguma antena.
+    fn contact(&self) -> bool {
+        match &self.world {
+            World::Space(c) => {
+                let climbing = c.m.ascent.as_ref().map(|a| a.t);
+                match climbing {
+                    Some(t) => !(self.fails(Fail::Radio) && (20.0..140.0).contains(&t)),
+                    None => !c.m.hidden() && (c.network || c.look > 0.0),
+                }
+            }
+            World::Rocket(f, _) => !(self.fails(Fail::Radio) && f.off_rail && f.vel[2] > 0.0),
+            World::Balloon(b) => !(self.fails(Fail::Radio) && b.flying && b.up && b.pos[2] > 1000.0 && b.pos[2] < 4000.0),
+        }
+    }
+
     /// O rádio alcança a estação agora?
     pub fn radio(&mut self) -> bool {
         if self.a.loss > 0.0 && self.rng.uniform() * 100.0 < self.a.loss {
             return false;
         }
-        match &self.world {
-            World::Space(c) => c.look > 0.0,
-            World::Rocket(f, _) => !(self.fails(Fail::Radio) && f.off_rail && f.vel[2] > 0.0),
-            _ => true,
-        }
+        self.contact()
     }
+}
+
+/// Relógio da placa: milissegundos em 32 bits, que dão a volta a cada 49 dias.
+fn clock32(t: f64) -> u32 {
+    (t * 1000.0) as u64 as u32
 }
 
 /// Computador de voo configurado para o perfil, como a estação faria pelo rádio.
@@ -382,6 +533,7 @@ pub fn flight_computer(p: &Profile, key: Key, session: u32) -> FlightComputer {
     let class = match p.kind {
         Kind::Rocket => Class::Rocket,
         Kind::Probe => Class::Probe,
+        Kind::Spacecraft if p.space.launcher.is_some() => Class::Launcher,
         Kind::Spacecraft => Class::Spacecraft,
     };
     let mut fc = FlightComputer::new(class, key, session);
@@ -484,8 +636,8 @@ impl Board {
             sim.feedback(&self.fc, Outputs { payload: self.fc.status().flags & msg::flag::PAYLOAD != 0, ..Default::default() });
             return;
         }
-        s.t_ms -= self.boot_ms;
-        s.logging = self.fc.class != Class::Spacecraft && self.log.ok();
+        s.t_ms = s.t_ms.wrapping_sub(self.boot_ms);
+        s.logging = !self.fc.craft() && self.log.ok();
         let out = self.fc.step(&s, tx);
         self.snapshot = self.fc.snapshot().map(|s| s.encode());
         if self.log.step(&mut self.fc, tx, &mut self.memory) {

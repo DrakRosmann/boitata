@@ -497,9 +497,11 @@ impl Mission {
         let craft = Craft::new(space);
         let (window, target) = schedule(space, site, from);
         let climb = ascent::plan(l, craft.mass(), site, target, window);
-        let a = Ascent::new(l.clone(), craft.mass(), site, target, climb.kick, window);
+        // O relógio da rampa começa pouco antes da hora de lançar.
+        let now = window - 600_000.0;
+        let a = Ascent::new(l.clone(), craft.mass(), site, target, climb.kick, now);
         let s = a.state();
-        Mission { ascent: Some(a), status: Status::Pad, window, ..Mission::orbiting(space, s, window) }
+        Mission { ascent: Some(a), status: Status::Pad, window, ..Mission::orbiting(space, s, now) }
     }
 
     /// Já em órbita.
@@ -507,6 +509,14 @@ impl Mission {
         Mission {
             ascent: None, craft: Craft::new(space), s, ms, auto: true, status: Status::Cruise, nodes: vec![], origin: (ms, s), rev: 0, thrust: 0.0, nose: unit(s.v), cutoff: false,
             space: space.clone(), brain: Brain::new(space), order: None, burning: None, check: ms + 60_000.0, thinking: None, release: 25.0, sync: false, window: ms,
+        }
+    }
+
+    /// Acendeu. Segurar a contagem não perde a janela: a hora de lançar é esta.
+    pub fn ignite(&mut self) {
+        if let Some(a) = self.ascent.as_mut().filter(|a| a.phase == ascent::Phase::Pad) {
+            a.wait(self.window);
+            a.ignite();
         }
     }
 
@@ -551,6 +561,19 @@ impl Mission {
             },
         };
         x.clamp(1.0, self.cap())
+    }
+
+    /// Segundos até pouco antes do próximo acontecimento.
+    pub fn jump(&self) -> f64 {
+        if !self.separated() || self.thinking.is_some() || self.status != Status::Cruise {
+            return 0.0;
+        }
+        match (&self.burning, self.order) {
+            (Some((o, _)), _) => self.craft.seconds(o.dv).min(7200.0) + 1.0,
+            (None, Some(o)) => ((o.start - self.ms) / 1000.0 - 10.0).max(0.0),
+            _ if self.auto && self.check.is_finite() => ((self.check - self.ms) / 1000.0).max(0.0),
+            _ => 0.0,
+        }
     }
 
     /// Queimas pedidas pela estação: o piloto automático sai.
@@ -626,7 +649,11 @@ impl Mission {
     pub fn step(&mut self, dt: f64) -> f64 {
         if let Some(a) = &mut self.ascent {
             let before = a.phase;
-            a.step(dt);
+            if before == ascent::Phase::Pad {
+                a.wait((a.ms + dt * 1000.0).min(self.window - 5000.0));
+            } else {
+                a.step(dt);
+            }
             (self.s, self.ms, self.thrust, self.nose) = (a.state(), a.ms, a.thrust, a.nose);
             self.status = match a.phase {
                 ascent::Phase::Pad => Status::Pad,
@@ -773,9 +800,9 @@ impl Mission {
     pub fn goal(&self) -> Goal {
         self.space.mission
     }
-    /// Hora da próxima queima.
+    /// Hora da próxima queima ou da próxima conferência da rota.
     pub fn next(&self) -> Option<f64> {
-        self.order.map(|o| o.start)
+        self.order.map(|o| o.start).or(Some(self.check).filter(|t| self.separated() && self.auto && self.status == Status::Cruise && t.is_finite()))
     }
 }
 
@@ -794,7 +821,7 @@ mod tests {
         let mut m = Mission::launch(&p.space, &launchers()[l], site, T);
         m.sync = true;
         m.cutoff = cut;
-        m.ascent.as_mut().unwrap().ignite();
+        m.ignite();
         let t0 = m.ms;
         let mut was = (m.status, false, m.rev);
         for _ in 0..3_000_000 {

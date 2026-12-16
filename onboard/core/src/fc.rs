@@ -252,7 +252,7 @@ impl FlightComputer {
     }
 
     /// Está valendo como nave: nasceu em órbita ou já se soltou do lançador.
-    fn craft(&self) -> bool {
+    pub fn craft(&self) -> bool {
         self.class == Class::Spacecraft || (self.class == Class::Launcher && self.state >= State::Detumble)
     }
     fn on_ground(&self) -> bool {
@@ -635,6 +635,9 @@ impl FlightComputer {
     }
 
     fn step_space(&mut self) {
+        if let Some(g) = self.s.gps.filter(|g| g.fix >= 3) {
+            (self.est.h, self.est.v) = (g.alt_msl, g.vu);
+        }
         if let Some(t) = self.s.trajectory {
             let on = t.thrust_n > 0.0;
             if on != self.burning {

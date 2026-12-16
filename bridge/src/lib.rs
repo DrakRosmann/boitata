@@ -10,6 +10,8 @@ pub mod orbit;
 pub mod physics;
 pub mod planner;
 pub mod profile;
+pub mod scenario;
+pub mod simctl;
 pub mod simulator;
 pub mod transport;
 

@@ -1,5 +1,6 @@
 //! Órbita das naves: SGP4, passagens sobre a estação, Doppler e traço no solo.
 
+use crate::astro::{self, Point};
 use crate::geo::enu_look;
 use crate::profile::Parking;
 use boitata_core::msg::Orbit;
@@ -10,9 +11,15 @@ pub const OMEGA: f64 = 7.292_115_146_7e-5;
 
 pub struct Sat {
     pub name: String,
-    pub tle: (String, String),
-    epoch_ms: f64,
-    k: sgp4::Constants,
+    /// Só de quem tem TLE.
+    pub tle: Option<(String, String)>,
+    source: Source,
+}
+
+enum Source {
+    Sgp4 { epoch_ms: f64, k: Box<sgp4::Constants> },
+    /// Trajetória calculada passo a passo, de quem sai da Terra ou acabou de queimar.
+    Path(Vec<Point>),
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -76,31 +83,76 @@ pub fn geodetic(r: [f64; 3]) -> (f64, f64, f64) {
     (lat.to_degrees(), r[1].atan2(r[0]).to_degrees(), h)
 }
 
+/// Referencial que gira com a Terra.
+pub fn ecef(r: [f64; 3], v: [f64; 3], ms: f64) -> ([f64; 3], [f64; 3]) {
+    let (s, c) = gmst(ms).sin_cos();
+    let rot = |a: [f64; 3]| [c * a[0] + s * a[1], -s * a[0] + c * a[1], a[2]];
+    let (r, v) = (rot(r), rot(v));
+    (r, [v[0] + OMEGA * r[1], v[1] - OMEGA * r[0], v[2]])
+}
+
+/// Fora da sombra da Terra?
+pub fn sunlit(r: [f64; 3], ms: f64) -> bool {
+    let s = sun(ms);
+    let along = r[0] * s[0] + r[1] * s[1] + r[2] * s[2];
+    let d2 = r.iter().map(|x| x * x).sum::<f64>() - along * along;
+    along > 0.0 || d2.sqrt() > 6378.137
+}
+
+/// Para onde aponta a antena de `site` (graus, graus, m) para ver o que está em `r` (TEME).
+pub fn look_from(site: (f64, f64, f64), r: [f64; 3], v: [f64; 3], ms: f64) -> Look {
+    let (r, v) = ecef(r, v, ms);
+    let (la, lo) = (site.0.to_radians(), site.1.to_radians());
+    let (a, f) = (6378.137, 1.0 / 298.257_223_563);
+    let e2 = f * (2.0 - f);
+    let n = a / (1.0 - e2 * la.sin().powi(2)).sqrt();
+    let h = site.2 / 1000.0;
+    let s = [(n + h) * la.cos() * lo.cos(), (n + h) * la.cos() * lo.sin(), (n * (1.0 - e2) + h) * la.sin()];
+    let d = [r[0] - s[0], r[1] - s[1], r[2] - s[2]];
+    let (az, el, range_km) = enu_look(site.0, site.1, d);
+    Look { az, el, range_km, range_rate: (d[0] * v[0] + d[1] * v[1] + d[2] * v[2]) / range_km }
+}
+
 impl Sat {
     pub fn from_tle(name: &str, l1: &str, l2: &str) -> Result<Sat, String> {
         let el = sgp4::Elements::from_tle(Some(name.to_string()), l1.trim().as_bytes(), l2.trim().as_bytes()).map_err(|e| format!("TLE inválido: {e}"))?;
         let k = sgp4::Constants::from_elements(&el).map_err(|e| format!("TLE sem órbita possível: {e}"))?;
         let epoch_ms = el.datetime.and_utc().timestamp_micros() as f64 / 1000.0;
-        Ok(Sat { name: name.to_string(), tle: (l1.trim().into(), l2.trim().into()), epoch_ms, k })
+        Ok(Sat { name: name.to_string(), tle: Some((l1.trim().into(), l2.trim().into())), source: Source::Sgp4 { epoch_ms, k: Box::new(k) } })
+    }
+
+    /// Segue as `hours` horas seguintes ao estado dado.
+    pub fn from_state(name: &str, s: &astro::State, ms: f64, hours: f64) -> Sat {
+        let path = astro::propagate(s, ms, ms + hours * 3_600_000.0, None, |p| p.r.iter().map(|x| x * x).sum::<f64>().sqrt() < 6400.0);
+        Sat { name: name.to_string(), tle: None, source: Source::Path(path) }
+    }
+
+    /// Até quando dá para dizer onde ela está (`None`: sem fim).
+    pub fn until(&self) -> Option<f64> {
+        match &self.source {
+            Source::Path(p) => p.last().map(|p| p.t),
+            Source::Sgp4 { .. } => None,
+        }
     }
 
     /// Posição e velocidade no referencial TEME, km e km/s.
     pub fn teme(&self, ms: f64) -> Option<([f64; 3], [f64; 3])> {
-        let p = self.k.propagate(sgp4::MinutesSinceEpoch((ms - self.epoch_ms) / 60_000.0)).ok()?;
-        Some((p.position, p.velocity))
-    }
-
-    fn ecef(&self, ms: f64) -> Option<([f64; 3], [f64; 3])> {
-        let (r, v) = self.teme(ms)?;
-        let (s, c) = gmst(ms).sin_cos();
-        let rot = |a: [f64; 3]| [c * a[0] + s * a[1], -s * a[0] + c * a[1], a[2]];
-        let (r, v) = (rot(r), rot(v));
-        Some((r, [v[0] + OMEGA * r[1], v[1] - OMEGA * r[0], v[2]]))
+        match &self.source {
+            Source::Sgp4 { epoch_ms, k } => {
+                let p = k.propagate(sgp4::MinutesSinceEpoch((ms - epoch_ms) / 60_000.0)).ok()?;
+                Some((p.position, p.velocity))
+            }
+            Source::Path(p) => {
+                let (a, b) = (p.first()?.t, p.last()?.t);
+                (ms >= a - 1000.0 && ms <= b).then(|| astro::at(p, ms)).map(|p| (p.r, p.v))
+            }
+        }
     }
 
     /// Latitude, longitude e altitude (km).
     pub fn subpoint(&self, ms: u64) -> Option<(f64, f64, f64)> {
-        Some(geodetic(self.ecef(ms as f64)?.0))
+        let (r, v) = self.teme(ms as f64)?;
+        Some(geodetic(ecef(r, v, ms as f64).0))
     }
 
     pub fn speed(&self, ms: u64) -> Option<f64> {
@@ -108,25 +160,13 @@ impl Sat {
     }
 
     pub fn sunlit(&self, ms: u64) -> Option<bool> {
-        let (r, _) = self.teme(ms as f64)?;
-        let s = sun(ms as f64);
-        let along = r[0] * s[0] + r[1] * s[1] + r[2] * s[2];
-        let d2 = r.iter().map(|x| x * x).sum::<f64>() - along * along;
-        Some(along > 0.0 || d2.sqrt() > 6378.137)
+        Some(sunlit(self.teme(ms as f64)?.0, ms as f64))
     }
 
     /// Para onde a antena aponta. `site`: latitude, longitude (graus) e altitude (m).
     pub fn look(&self, site: (f64, f64, f64), ms: f64) -> Option<Look> {
-        let (r, v) = self.ecef(ms)?;
-        let (la, lo) = (site.0.to_radians(), site.1.to_radians());
-        let (a, f) = (6378.137, 1.0 / 298.257_223_563);
-        let e2 = f * (2.0 - f);
-        let n = a / (1.0 - e2 * la.sin().powi(2)).sqrt();
-        let h = site.2 / 1000.0;
-        let s = [(n + h) * la.cos() * lo.cos(), (n + h) * la.cos() * lo.sin(), (n * (1.0 - e2) + h) * la.sin()];
-        let d = [r[0] - s[0], r[1] - s[1], r[2] - s[2]];
-        let (az, el, range_km) = enu_look(site.0, site.1, d);
-        Some(Look { az, el, range_km, range_rate: (d[0] * v[0] + d[1] * v[1] + d[2] * v[2]) / range_km })
+        let (r, v) = self.teme(ms)?;
+        Some(look_from(site, r, v, ms))
     }
 
     /// Passagens acima de `min_el` graus nas próximas `hours` horas (inclui a de agora).
@@ -291,8 +331,9 @@ mod tests {
     #[test]
     fn epoca_do_tle() {
         let s = sat();
-        assert!((s.epoch_ms - T as f64).abs() < 5.0, "{}", s.epoch_ms - T as f64);
-        assert_eq!((s.tle.0.len(), s.tle.1.len()), (69, 69));
+        let Source::Sgp4 { epoch_ms, .. } = s.source else { panic!() };
+        assert!((epoch_ms - T as f64).abs() < 5.0, "{}", epoch_ms - T as f64);
+        assert_eq!(s.tle.map(|t| (t.0.len(), t.1.len())), Some((69, 69)));
     }
 
     #[test]
@@ -338,6 +379,17 @@ mod tests {
         assert!((h(&s, T) - 35_786.0).abs() < 100.0 && s.look(SITE, T as f64).unwrap().el > 70.0);
         let leo = Parking { perigee_km: 200.0, apogee_km: 200.0, inc: 28.5, ..p };
         assert!(sat(&parking_over(&leo, (SITE.0, SITE.1), T)).look(SITE, T as f64 + 240_000.0).unwrap().el > 20.0);
+    }
+
+    #[test]
+    fn trajetoria_calculada_passa_nas_mesmas_horas() {
+        let s = sat();
+        let (r, v) = s.teme(T as f64).unwrap();
+        let p = Sat::from_state("x", &astro::State { r, v }, T as f64, 30.0);
+        let (a, b) = (s.passes(SITE, T, 12.0, 0.0), p.passes(SITE, T, 12.0, 0.0));
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(&b).all(|(a, b)| a.tca.abs_diff(b.tca) < 15_000 && (a.max_el - b.max_el).abs() < 2.0));
+        assert!(p.until().is_some() && p.teme(T as f64 + 31.0 * 3.6e6).is_none() && p.tle.is_none());
     }
 
     #[test]
