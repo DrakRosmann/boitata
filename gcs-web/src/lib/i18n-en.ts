@@ -509,6 +509,7 @@ export const EN: Record<string, string> = {
   "modelo de URL com {z}, {x} e {y}": "URL template with {z}, {x} and {y}",
   "Computador reinicia em voo": "Computer resets in flight",
   "Destino": "Destination",
+  "Inclinação da órbita": "Inclination",
   "Órbita de partida": "Starting orbit",
   "Perigeu": "Perigee",
   "0 = sem órbita planejada": "0 = no planned orbit",

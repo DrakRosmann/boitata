@@ -44,7 +44,10 @@ veículo recusa armar.
 
 ## Limites
 
-* Não grava a bordo. Desmarque **Exigir gravação a bordo** em Configurar → Contagem.
+* A gravação de bordo usa 896 KB da flash interna, na metade que não tem o programa. Dá para alguns voos comuns ou
+  um de balão. Ela é apagada só por comando, e o apagamento acontece na partida seguinte: o veículo reinicia sozinho.
+* A retomada depois de um reinício usa a RAM de backup. Ela aguenta quedas de tensão curtas, não a falta completa
+  de energia: nesse caso o veículo liga como novo.
 * O acelerômetro satura em 16 g. Para motores mais fortes ele precisa ser trocado.
 * Sem as chaves das travas ligadas, o foguete recusa armar por falta de continuidade.
 * Os parâmetros ficam no último setor da flash, e o setor só é apagado ao ligar.
@@ -56,3 +59,7 @@ veículo recusa armar.
 3. Com os servos e sem carga: a trava fecha ao ligar e não se mexe ao reiniciar.
 4. Desligue cada sensor: o veículo recusa armar.
 5. Numa câmara de vácuo simples, o piloto abre no apogeu simulado e o principal na altura escolhida.
+6. Aperte o reset com o veículo parado e desarmado, e depois armado: ele volta desarmado e não abre nada.
+7. Na câmara de vácuo, aperte o reset durante a descida: o evento "Computador reiniciou em voo e continuou" aparece, e o
+   principal ainda abre na altura certa.
+8. Baixe a gravação desse teste em Analisar → Gravação de bordo, apague a memória e confira que ela voltou a zero.

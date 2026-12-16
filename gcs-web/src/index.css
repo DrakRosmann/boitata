@@ -597,3 +597,5 @@ textarea.lines { resize: vertical; line-height: 1.6; display: block; }
 .obrow { text-transform: none; letter-spacing: 0; padding: 8px 0; } .obrow small { color: var(--muted); } .obrow progress { width: 140px; accent-color: var(--blue-2); }
 .lp .db > .tog, .lp .grid2 > .tog { display: flex; flex-direction: row; align-items: center; gap: 8px; font-size: 12.5px; color: var(--fg); } .lp .tog input { flex: none; width: 16px; height: 16px; margin: 0; }
 .map.orbit { background: #07090d; }
+
+.rp:empty { display: none }

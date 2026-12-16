@@ -327,7 +327,9 @@ export class SpaceView {
     if (f === 'sun') d = Math.max(d, 160_000)
     const n = mission.near && this.markers.get(`p:n${mission.sel}`)
     if (n) d = Math.max(R * 1.2, n.pos.length() * 1.15)
-    const k = (d * 1.35) / Math.tan((this.camera.fov * Math.PI) / 360) / Math.min(1, this.camera.aspect * 0.75)
+    // O que sobra entre os painéis; no celular eles cobrem a maior parte da altura.
+    const free = this.w > 760 ? (this.w - (this.w > 1180 ? 780 : 660)) / this.h : 0.5
+    const k = (d * 1.15) / Math.tan((this.camera.fov * Math.PI) / 360) / Math.max(0.3, Math.min(1, free))
     this.controls.minDistance = R * 1.2
     this.controls.maxDistance = 2e6
     const dir = this.camera.position.clone().normalize()

@@ -1,8 +1,8 @@
 # Boitatá
 
-Estação de solo para o que sobe: foguetes de modelismo e de sondagem, sondas em balão e CubeSats. Faz a
-contagem, mostra a telemetria, prevê o voo e o pouso, ajuda a achar o veículo no mato e acompanha naves em
-órbita. Vem com o programa do computador de bordo e com um veículo simulado para treinar sem hardware.
+Estação de solo para o que sobe: foguetes de modelismo e de sondagem, sondas em balão, satélites e sondas
+para a Lua, Marte e Vênus. Faz a contagem, mostra a telemetria, prevê o voo e o pouso, ajuda a achar o veículo no
+mato, acompanha naves em órbita e planeja as manobras delas. Vem com o programa do computador de bordo e com um veículo simulado para treinar sem hardware.
 
 O nome é o da cobra de fogo das lendas brasileiras. O projeto deriva da estação do drone
 [Aracuã-7](https://github.com/DrakRosmann/aracua-7).
@@ -29,24 +29,42 @@ desktop junta tudo numa janela: veja [`desktop/`](desktop/).
 
 **Lançar.** Contagem regressiva com esperas programadas, lista de verificação e votação GO ou NO-GO. A
 estação confere sozinha telemetria, sensores, bateria, GPS, vento, rajada, continuidade, inclinação e
-se 95% dos pousos previstos cabem na área de segurança. Um critério que falha segura a contagem.
+se 95% dos pousos previstos cabem na área de segurança, com e sem paraquedas. Um critério que falha segura a contagem.
 
-**Voo.** Mapa com o rastro, altura medida sobre a prevista, sequência de eventos e anúncio por voz. O pouso é
-recalculado durante a descida. Depois, a tela guia a pessoa até o veículo, com direção e distância, e o mapa
+**Voo.** Mapa com o rastro, altura medida sobre a prevista, sequência de eventos e anúncio por voz. Na subida, um ✕
+mostra onde o foguete cai se nada abrir; na descida, o pouso é recalculado. Depois, a tela guia a pessoa até o veículo, com direção e distância, e o mapa
 funciona sem internet se for baixado antes.
 
 ![Descida no paraquedas piloto, com o pouso previsto](docs/img/voo.jpg)
 
 **Planejar.** Até quatro estágios, curvas de motor em `.eng` (as do ThrustCurve.org), paraquedas, vento por camadas
-digitado ou previsto, e 150 voos sorteados para mostrar onde o foguete pode cair.
+digitado ou previsto, e 150 voos sorteados para mostrar onde o foguete pousa e onde cai sem paraquedas, com a
+velocidade e a energia do impacto. Há motores genéricos das classes A a O e modelos prontos, do primeiro
+foguete com motor C à sonda em órbita de Marte.
+
+![Pouso previsto, em laranja, e queda sem paraquedas, em vermelho](docs/img/planejar.jpg)
 
 **Órbita.** Próximas passagens, azimute e elevação, Doppler e frequência a sintonizar, rotor de antena pelo Hamlib
 e os modos da nave. Os elementos vêm do CelesTrak, de um TLE colado ou do GPS de bordo.
 
+A vista 3D mostra a Terra com dia e noite, a Lua, Marte, Vênus, o Sol e a trajetória da nave; um globo e um mapa
+plano mostram o rastro no chão.
+
+**Manobras.** Clique na trajetória para criar uma queima e puxe as setas para mudar o Δv, como no Kerbal Space
+Program; a trajetória se refaz enquanto você puxa. Há manobras prontas (circularizar, mudar a altura ou a
+inclinação, Hohmann, ir à geoestacionária), a ida à Lua a partir da órbita em que a nave está e as janelas de
+lançamento para Marte e Vênus. O painel diz quanto propelente cada queima gasta, quanto dura, se os estágios dão
+conta e se a estação vai estar vendo a nave na hora.
+
+![Ida à Lua: a queima de saída, com as setas de manobra](docs/img/manobras.jpg)
+
+![Janelas de lançamento e a viagem até Marte](docs/img/marte.jpg)
+
 ![Passagem de um CubeSat sobre a estação](docs/img/orbita.jpg)
 
 **Analisar.** Gráficos, exportação em CSV e KML, diário de voos. Tudo o que passa pelo rádio é gravado e pode
-ser reproduzido.
+ser reproduzido. O computador de bordo também grava o voo inteiro na memória dele: depois do pouso, a estação baixa
+essa gravação pelo rádio, útil quando o sinal sumiu no meio.
 
 A interface está em português e inglês, com tema claro e escuro.
 
@@ -68,17 +86,23 @@ fábrica, que é pública.
 ## Limites e segurança
 
 * **Não há guiagem.** O programa não dirige foguete nenhum, e não vai passar a dirigir. Ele mede, prevê, abre
-  paraquedas e comanda a ignição.
+  paraquedas e comanda a ignição. O plano de manobras é só um plano: nada dele é enviado à nave.
+* **O plano de manobras não serve para navegar uma nave de verdade.** As queimas contam como instantâneas, não
+  há arrasto nem pressão da luz, e as posições da Lua e dos planetas erram até uns minutos de arco. Serve para
+  escolher datas, motores e propelente, e para aprender.
 * **O firmware compila, mas nunca rodou numa placa.** Teste em bancada, sem motor e sem carga de
   ejeção, antes de qualquer voo. Voe com um altímetro comercial independente abrindo os paraquedas.
-* **Se o computador de bordo reiniciar em voo**, ele volta ao estado "no chão", desarmado, e não abre nada. Mais uma
-  razão para o altímetro independente.
+* **Se o computador de bordo reiniciar em voo**, ele retoma de onde estava, depois de conferir pelo barômetro que
+  está mesmo subindo ou descendo, o que leva cerca de um segundo. Sem barômetro e sem energia, não retoma. Foi testado só em simulação.
+* **A queda sem paraquedas é uma estimativa**: supõe o foguete inteiro, de nariz para baixo. Se ele quebrar, as
+  partes caem em outro lugar.
 * **A caixa de ignição existe só como lógica e simulação.** Não há firmware nem esquema elétrico para
   ela. Sem uma caixa, escolha **À mão** em Configurar → Contagem: a estação só conta, e o disparo é do
   sistema de lançamento do seu clube.
 * **A previsão é um modelo de ponto.** Não calcula centro de pressão, estabilidade nem resistência da
   estrutura. Use o OpenRocket ou outro programa do tipo para projetar.
-* **Os motores "Genérico" são curvas inventadas** para exemplo. Importe a curva do motor que você vai usar.
+* **Os motores que vêm com o programa são inventados**, com valores típicos de cada classe. Importe a curva do motor
+  que você vai usar.
 * **A telemetria não é cifrada nem autenticada.** Só os comandos são assinados.
 * **A lei é sua responsabilidade.** Lançar foguetes e balões exige autorização do espaço aéreo (no
   Brasil, do DECEA) e, conforme o motor e a frequência de rádio, outras licenças. A lista de verificação lembra
@@ -96,4 +120,5 @@ Como as partes se encaixam: [docs/arquitetura.md](docs/arquitetura.md).
 
 ## Licença
 
-[MIT](LICENSE). As imagens de satélite nas telas são © Esri, Maxar e Earthstar Geographics.
+[MIT](LICENSE). As imagens de satélite nas telas são © Esri, Maxar e Earthstar Geographics. O contorno dos continentes
+vem do Natural Earth, em domínio público.

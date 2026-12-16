@@ -74,6 +74,8 @@ const falhas = await suite('Ponte + simulador', [
     await c.until(() => c.last.launch.phase === 'counting' && c.last.launch.left < 9 && c.t.pad.armed, 12_000, 'caixa armada na contagem final')
     verdade(c.t.pad.siren, 'a sirene devia tocar')
     await c.until(() => c.events.includes('Liftoff'), 12_000, 'decolagem')
+    await c.until(() => c.t.state === 'Coast' && c.t.impact, 10_000, 'onde cai sem paraquedas')
+    verdade(c.t.impact.v > 60 && c.t.impact.eta > 10, JSON.stringify(c.t.impact))
     verdade(c.last.launch.phase === 'flight' || (await sleep(400), c.last.launch.phase === 'flight'), 'fase de voo')
     await c.until(() => c.t.state === 'Drogue' && c.t.landing, 30_000, 'previsão de pouso no piloto')
     const previsto = c.t.landing
@@ -254,6 +256,88 @@ const falhas = await suite('Ponte + simulador', [
       verdade(/^P \d+\.\d \d+\.\d$/.test(alvos[0]), alvos[0])
     } finally { s.stop(); rotor.close() }
   }],
+
+  ['reinício em voo: continua, recupera e a gravação de bordo vai para o diário', async () => {
+    const s = await pilha({ sim: ['--time-scale', '6', '--fail', 'reset', '--fail', 'radio'] })
+    let r
+    try {
+      const c = await s.cliente()
+      await preparar(c)
+      igual(c.last.onboard.flights, [], 'memória vazia antes do voo')
+      await c.uplink('Arm')
+      await c.until(() => c.t.armed, 3_000, 'armar')
+      c.send({ cmd: 'count_start' })
+      await c.until(() => c.t.state === 'Drogue', 60_000, 'piloto aberto')
+      c.send({ cmd: 'onboard_erase' })
+      await c.until(() => c.events.includes('Landed'), 120_000, 'pouso')
+      igual(c.events.filter((e, i) => c.events.indexOf(e) !== i), [], 'eventos repetidos')
+      verdade(!c.events.includes('Burnout'), 'o rádio devia ter perdido o fim da queima')
+      await c.until(() => c.last.flights.flights.length === 1 && c.last.onboard.flights.length === 1, 15_000, 'diário e gravação')
+      verdade(c.last.onboard.used > 50_000, `o comando de apagar em voo não podia valer (${c.last.onboard.used} bytes)`)
+      const n = c.last.onboard.flights[0].n
+      c.send({ cmd: 'onboard_fetch', n })
+      await c.until(() => c.last.onboard.download?.done > 0, 10_000, 'download')
+      await c.until(() => c.last.flights.flights[0].onboard_file, 180_000, 'gravação no diário')
+      igual(c.last.flights.flights.length, 1, 'o mesmo voo, não outro')
+      const arquivo = c.last.flights.flights[0].onboard_file
+      c.send({ cmd: 'onboard_erase' })
+      await c.until(() => c.last.onboard.used === 0 && !c.last.onboard.flights.length, 15_000, 'memória apagada')
+      const apogeu = c.t.max_alt
+      s.stop()
+      // O rádio sumiu no meio do voo; a gravação de bordo tem tudo.
+      r = await pilha({ bridge: ['--replay', arquivo, '--replay-speed', '20'], veiculo: false })
+      const v = await new Ponte(r.url).connect()
+      await v.until(() => v.events.includes('Landed'), 60_000, 'pouso na gravação de bordo')
+      for (const e of ['Liftoff', 'Burnout', 'Resumed', 'Apogee', 'DrogueOk', 'MainOk']) verdade(v.events.includes(e), `a gravação não tem ${e}: ${v.events}`)
+      verdade(Math.abs(v.t.max_alt / apogeu - 1) < 0.02, `apogeu ${v.t.max_alt} na gravação e ${apogeu} no rádio`)
+    } finally { s.stop(); r?.stop() }
+  }],
+
+  ['queda sem paraquedas: entra no plano e no critério da área', () => com({}, async (s, c) => {
+    await preparar(c)
+    const { plan } = c.last.plan
+    verdade(plan.ballistic.dist > plan.landing_dist && plan.ballistic.v > 60 && plan.ballistic.points.length > 50, JSON.stringify({ ...plan.ballistic, points: 0 }))
+    const area = () => c.last.launch.criteria.find((x) => x.id === 'area')
+    const raio = (plan.max_range + plan.ballistic.max_range) / 2
+    verdade(plan.ballistic.max_range > plan.max_range, 'a queda devia ir mais longe que o pouso')
+    const launch = { ...c.last.station.launch, safe_radius: raio }
+    c.send({ cmd: 'config_set', patch: { launch } })
+    await c.until(() => area()?.ok === false, 5_000, 'área pequena para a queda')
+    c.send({ cmd: 'config_set', patch: { launch: { ...launch, safe_ballistic: false } } })
+    await c.until(() => area()?.ok === true, 5_000, 'área basta para o pouso com paraquedas')
+  })],
+
+  ['missão à Lua: órbita do perfil, plano guardado e plano ruim recusado', async () => {
+    const s = await pilha({ veiculo: false })
+    try {
+      const c = await new Ponte(s.url).connect()
+      await c.until(() => c.last.station && c.last.hello, 3_000, 'configuração')
+      verdade(c.last.hello.engines.length > 5 && ['geo', 'lua', 'marte', 'venus'].every((id) => c.last.hello.presets.some((p) => p.id === id)), 'missões e motores')
+      const profile = c.last.hello.presets.find((p) => p.id === 'lua').profile
+      c.send({ cmd: 'config_set', patch: { profile, site: SITE } })
+      await c.until(() => c.last.orbit?.planned && c.t?.sat?.r, 10_000, 'órbita do perfil')
+      const { r, v } = c.t.sat
+      verdade(Math.abs(Math.hypot(...r) - 6578) < 30 && Math.abs(Math.hypot(...v) - 7.78) < 0.05, JSON.stringify(c.t.sat))
+      const plan = { t0: c.t.t, r, v, nodes: [{ t: c.t.t + 3.6e6, dv: [3130.25, -12.5, 3] }] }
+      const com = (p) => c.send({ cmd: 'config_set', patch: { profile: { ...c.last.station.profile, space: { ...c.last.station.profile.space, plan: p } } } })
+      com(plan)
+      await c.until(() => c.last.station.profile.space.plan?.nodes.length === 1, 3_000, 'plano guardado')
+      com({ ...plan, nodes: [{ t: 0, dv: [1e9, 0, 0] }] })
+      verdade((await c.next('error', 3_000)).message.includes('plano'), 'devia recusar')
+      s.stop()
+      const n = await pilha({ veiculo: false, dir: s.dir })
+      const d = await new Ponte(n.url).connect()
+      await d.until(() => d.last.station, 3_000, 'configuração relida')
+      n.stop()
+      igual(d.last.station.profile.space.plan.nodes[0].dv, [3130.25, -12.5, 3], 'plano depois de reabrir')
+    } finally { s.stop() }
+  }],
+
+  ['nave a caminho da geoestacionária: o simulador põe na órbita do perfil', () => com({ preset: 'geo' }, async (s, c) => {
+    c.send({ cmd: 'config_set', patch: { profile: c.last.hello.presets.find((p) => p.id === 'geo').profile, site: SITE } })
+    await c.until(() => c.last.orbit?.onboard && c.t.sat?.look, 20_000, 'órbita pelo rádio')
+    verdade(c.t.sat.alt_km > 30_000 && c.t.sat.look.el > 30, JSON.stringify(c.t.sat))
+  })],
 
   ['rastreador GPS simples (NMEA) aparece no mapa', async () => {
     const { createSocket } = await import('node:dgram')

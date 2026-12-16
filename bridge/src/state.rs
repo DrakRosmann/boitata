@@ -178,9 +178,11 @@ impl Vehicle {
                     if self.status.is_none_or(|o| o.session != s.session) {
                         news.push(News::Session { pad: false, session: s.session });
                         self.params.clear();
-                        // Reiniciou: os números dos eventos recomeçam.
+                        // Reiniciou na bancada: números e relógio recomeçam, e um evento novo pode
+                        // ser igual a um velho. Em voo os dois continuam, e os eventos ainda repetidos
+                        // pelo rádio já foram vistos.
                         if self.status.is_some() {
-                            self.seen.clear();
+                            self.seen.retain(|(_, t)| *t > 10_000);
                         }
                     }
                     self.status = Some(s);

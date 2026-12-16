@@ -26,7 +26,7 @@ export function CraftFields({ sp, onChange }: { sp: Space; onChange: (s: Space) 
       <div className="grid3">
         <NumField label={tr('Perigeu')} hint={tr('0 = sem órbita planejada')} unit="km" min={0} max={400000} value={sp.parking.perigee_km} onCommit={(perigee_km) => park({ perigee_km: perigee_km && Math.max(120, perigee_km) })} />
         <NumField label={tr('Apogeu')} unit="km" min={0} max={400000} value={sp.parking.apogee_km} onCommit={(apogee_km) => park({ apogee_km })} />
-        <NumField label={tr('Inclinação')} unit="°" min={0} max={180} value={sp.parking.inc} onCommit={(inc) => park({ inc })} />
+        <NumField label={tr('Inclinação da órbita')} unit="°" min={0} max={180} value={sp.parking.inc} onCommit={(inc) => park({ inc })} />
         <NumField label={tr('Nodo ascendente')} unit="°" min={-360} max={360} value={sp.parking.raan} onCommit={(raan) => park({ raan })} />
         <NumField label={tr('Arg. do perigeu')} unit="°" min={-360} max={360} value={sp.parking.argp} onCommit={(argp) => park({ argp })} />
       </div>

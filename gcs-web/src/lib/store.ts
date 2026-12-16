@@ -338,7 +338,7 @@ class Station {
         break
       case 'notice':
         if (m.key === 'motors') this.addLog('ok', tr('Motores importados: {n}', { n: m.names.join(', ') }), true)
-        if (m.key === 'onboard') this.addLog('ok', tr('Gravação de bordo salva: {n}', { n: m.names.join(', ') }), true)
+        if (m.key === 'onboard') this.addLog('ok', tr('Gravação de bordo salva: {n}', { n: m.names.map((x) => x.split(/[\\/]/).pop()).join(', ') }), true)
         break
       case 'error':
         this.planning = false

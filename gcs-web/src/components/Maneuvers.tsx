@@ -172,7 +172,7 @@ export function ManeuverDetails() {
       <div className="rp-h static">{info ? tr('Órbita depois da queima {n}', { n: i + 1 }) : mission.nodes.length ? tr('Órbita final') : tr('Órbita atual')}<span className="sp" /><span className="tag">{BODY_NAME[shown.body]}</span></div>
       <div className="vals">
         <Stat k={tr('Ponto mais baixo')} v={fmtKm(shown.el.pe)} cls={shown.el.pe < A.BODY[shown.body].air ? 'crit' : ''} /><Stat k={tr('Ponto mais alto')} v={shown.el.e < 1 ? fmtKm(shown.el.ap) : tr('escapa')} />
-        {shown.body === 'earth' && shown.el.e < 1 ? <Stat k={tr('Inclinação')} v={num(shown.el.inc, 2)} u="°" /> : <Stat k={tr('Excentricidade')} v={num(shown.el.e, 3)} />}
+        {shown.body === 'earth' && shown.el.e < 1 ? <Stat k={tr('Inclinação da órbita')} v={num(shown.el.inc, 2)} u="°" /> : <Stat k={tr('Excentricidade')} v={num(shown.el.e, 3)} />}
         {shown.el.e < 1 ? <Stat k={tr('Uma volta em')} v={until(shown.el.period * 1000)} /> : <Stat k={tr('Velocidade no infinito')} v={num(shown.el.vinf, 2)} u="km/s" />}
       </div>
       {(tj.approaches.length > 0 || tj.end) && <div className="db tight top-line">
@@ -202,8 +202,9 @@ function NodeCard({ i, info, spent }: { i: number; info?: A.NodeInfo; spent: A.S
   const shift = (d: number) => mission.setNode(n.id, { t: n.t + d })
   const look = site && info && A.lookAt(site, info.state.r, n.t)
   const local = new Date(n.t - new Date(n.t).getTimezoneOffset() * 60_000).toISOString().slice(0, 19)
-  // Queima comprida perto do tamanho da volta: a conta instantânea engana.
-  const long = P > 0 && spent.seconds > P / 1000 / 12 && info!.before.e < 0.7
+  // Quanto da volta ela dura: acima de uns 25° a conta instantânea engana.
+  const rel = info && A.relative(info.state, info.body, info.state.t)
+  const long = rel && spent.seconds * (norm(A.cross(rel.r, rel.v)) / A.dot(rel.r, rel.r)) > 0.45
   const aim = () => {
     const dv = A.correct(mission.plan, i, t!, sp.capture.pe)
     if (dv) mission.setNode(n.id, { dv })

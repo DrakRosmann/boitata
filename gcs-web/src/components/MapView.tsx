@@ -95,7 +95,7 @@ export function MapView() {
         const lons = pts.map((p) => p.lon), lats = pts.map((p) => p.lat)
         const w = map.getContainer().clientWidth
         map.fitBounds([[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]], {
-          padding: w > 900 ? { top: 80, bottom: 80, left: 90, right: 420 } : 50, maxZoom: 16, duration: 600,
+          padding: w > 900 ? { top: 80, bottom: 80, left: station.view === 'plan' ? 400 : 90, right: 420 } : 50, maxZoom: 16, duration: 600,
         })
       },
     }
@@ -154,7 +154,7 @@ export function MapView() {
           areas.push(poly(ring(c, p.r95), { k: 'r95', label: '95%' }))
           if (full) areas.push(poly(ring(c, p.r50), { k: 'r50', label: '50%' }))
           const b = p.ballistic
-          if (b) areas.push(poly(ring({ lat: b.center[0], lon: b.center[1] }, b.r95), { k: 'hit', label: tr('sem paraquedas, 95%') }))
+          if (b && full) areas.push(poly(ring({ lat: b.center[0], lon: b.center[1] }, b.r95), { k: 'hit', label: tr('sem paraquedas, 95%') }))
         }
         if (s?.site && s.launch.safe_radius > 0 && station.view !== 'orbit') areas.push(poly(ring(s.site, s.launch.safe_radius), { k: 'safe', label: tr('área de segurança') }))
         set('areas', fc(areas))

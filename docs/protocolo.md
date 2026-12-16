@@ -43,6 +43,8 @@ versões novas acrescentam campos ali.
 | 7 | Nave | 1 Hz | `t_ms u32, soc u8, sunlit u8, solar_mw u16, load_mw u16, rate i16×3 (0,01°/s), point_err u16 (0,01°), wheel i16×3, stored_kb u32, sent_kb u32, panel_c i8, boots u16, antenna u8` |
 | 8 | Órbita | 10 s | `epoch_ms u64, mean_motion f64, ecc f32, inc f32, raan f32, argp f32, mean_anomaly f32, bstar f32` (elementos médios TEME, para SGP4) |
 | 9 | Caixa | 2 Hz | `t_ms u32, flags u16, batt_mv u16, wind f32, wind_dir u16, gust f32, temp_c f32, humidity u8, pressure f32, fired_ms u32, session u32` |
+| 10 | Memória | 5 s, no chão | `total u16, used u16, active u8`, depois até 16 vezes `n u16, first u16, blocks u16` (voo, primeiro bloco e quantos; tudo em blocos de 512 bytes) |
+| 11 | Trecho da gravação | a pedido | `block u16, part u8 (0 a 7), 64 bytes` |
 
 O eixo x do corpo aponta para o nariz. `alt` é a altura sobre a rampa; `alt_msl`, a do GPS. As cópias de um
 evento têm o mesmo `n`.
@@ -63,7 +65,8 @@ ignorado (transônico), 7 apitando, 8 chave de fábrica, 9 carga útil ligada.
 **code:** 1 ligou, 2 armou, 3 desarmou, 4 decolagem, 5 fim da queima, 6 separação, 7 estágio aceso,
 8 apogeu, 9 e 10 piloto comandado e confirmado, 11 e 12 principal comandado e confirmado, 13 pouso,
 14 estouro do balão, 15 linha cortada, 16 mudou de modo, 17 bateria fraca, 18 temporizador de reserva,
-19 abertura à mão, 20 modo seguro.
+19 abertura à mão, 20 modo seguro, 21 reiniciou em voo e continuou (`arg` = fase retomada). Depois de um 21 a
+`sessão` muda, mas `t_ms` e `n` continuam de onde estavam.
 
 Exemplo: apogeu (evento 5, sequência 42) aos 18,25 s, com 1680,5 m e −0,25 m/s.
 
@@ -86,6 +89,8 @@ Carga: `cmd u8, contador u32, argumentos, assinatura 8 bytes`.
 | 8 zerar altitude, 9 reiniciar | veículo no chão | |
 | 10 cortar a linha | balão subindo | |
 | 11 mudar de modo | nave | `u8` state |
+| 13 ler a gravação | veículo no chão | `first u16, count u8` (blocos) |
+| 14 apagar a gravação | veículo no chão | |
 | 32 armar, 33 desarmar, 34 acender | caixa | |
 | 35 sirene | caixa | `u8` 0 ou 1 |
 
@@ -118,6 +123,18 @@ Exemplo: armar, contador 7, sequência 7, frase `boitata`, sessão `0x12345678`.
 O relé só fecha com tudo isto ao mesmo tempo: chave física ligada, continuidade no ignitor, comando de
 armar aceito, comando de acender aceito depois dele, e algum comando ouvido nos últimos 3 s. Armada sem acender
 por 120 s, ela desarma. A corrente dura 2 s. A lógica está em `onboard/core/src/pad.rs`.
+
+## Gravação de bordo
+
+A memória é dividida em blocos de 512 bytes, little-endian:
+
+```
+"BTL1" | voo u16 | posição no voo u32 | usados u16 | quadros (até 498 bytes) | CRC-16 dos 510 bytes anteriores
+```
+
+Dentro dos blocos vão os mesmos quadros do rádio, com o 0x00 no fim; um quadro pode começar num bloco e terminar no
+seguinte. Bloco apagado é todo 0xFF. Para ler, a estação pede faixas de blocos com o comando 13, confere a soma de
+cada um e pede de novo os que vieram com buraco.
 
 ## Gravação `.bvoo`
 
