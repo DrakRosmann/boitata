@@ -7,7 +7,7 @@ import type { Sample } from './export'
 import { getLang, setLang, t as tr, type Lang } from './i18n'
 import { bridgeError, cmdName, eventLevel, eventName, holdReason, reasonName, resultName } from './labels'
 import { setupTiles } from './tiles'
-import type { Flight, FlightEvent, Hello, LatLon, LaunchMsg, OrbitMsg, ParamDef, Patch, Plan, ReplayState, ServerMessage, StationMsg, Telemetry, TrackPoint } from '../types'
+import type { Flight, FlightEvent, Hello, LatLon, LaunchMsg, OnboardMsg, OrbitMsg, ParamDef, Patch, Plan, ReplayState, ServerMessage, StationMsg, Telemetry, TrackPoint } from '../types'
 
 export type View = 'launch' | 'fly' | 'plan' | 'orbit' | 'setup' | 'analyze'
 export type Level = 'info' | 'ok' | 'warn' | 'error'
@@ -22,13 +22,15 @@ export interface Settings {
   theme: 'dark' | 'light'
   /** Fala a contagem e os eventos em voz alta. */
   voice: boolean
+  /** Como a tela Órbita mostra o mundo. */
+  world: 'space' | 'globe' | 'flat'
 }
 
 const DEFAULTS: Settings = {
   bridgeUrl: `ws://${location.hostname || '127.0.0.1'}:8775`,
   tileUrl: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
   tileAttribution: 'Imagens © Esri, Maxar, Earthstar Geographics',
-  keepTiles: true, lang: getLang(), theme: 'dark', voice: false,
+  keepTiles: true, lang: getLang(), theme: 'dark', voice: false, world: 'space',
 }
 const KEY = 'boitata.settings'
 
@@ -52,7 +54,7 @@ function loadSettings(): Settings {
   return s
 }
 
-export type Channel = 'conn' | 'telemetry' | 'ui' | 'log' | 'station' | 'launch' | 'events' | 'track' | 'plan' | 'orbit' | 'flights' | 'params' | 'replay' | 'link'
+export type Channel = 'conn' | 'telemetry' | 'ui' | 'log' | 'station' | 'launch' | 'events' | 'track' | 'plan' | 'orbit' | 'flights' | 'params' | 'replay' | 'link' | 'onboard' | 'mission' | 'clock'
 const versions: Partial<Record<Channel, number>> = {}
 const listeners = new Map<Channel, Set<() => void>>()
 
@@ -67,6 +69,12 @@ export function useChannels(...chs: Channel[]) {
     },
     () => (key.split(',') as Channel[]).reduce((a, c) => a + (versions[c] ?? 0), 0),
   )
+}
+
+/** Assina um canal fora do React; devolve como cancelar. */
+export function listen(chs: Channel[], cb: () => void) {
+  chs.forEach((c) => (listeners.get(c) ?? listeners.set(c, new Set()).get(c)!).add(cb))
+  return () => chs.forEach((c) => listeners.get(c)?.delete(cb))
 }
 
 export interface MapApi {
@@ -94,6 +102,8 @@ class Station {
   planning = false
   orbit: OrbitMsg | null = null
   flights: Flight[] = []
+  /** Gravações na memória do veículo. */
+  onboard: OnboardMsg | null = null
   params: Record<string, number> = {}
   paramDefs: ParamDef[] = []
   replay: ReplayState | null = null
@@ -314,6 +324,10 @@ class Station {
         this.orbit = m
         this.emit('orbit')
         break
+      case 'onboard':
+        this.onboard = m
+        this.emit('onboard')
+        break
       case 'flights':
         this.flights = m.flights
         this.emit('flights')
@@ -324,6 +338,7 @@ class Station {
         break
       case 'notice':
         if (m.key === 'motors') this.addLog('ok', tr('Motores importados: {n}', { n: m.names.join(', ') }), true)
+        if (m.key === 'onboard') this.addLog('ok', tr('Gravação de bordo salva: {n}', { n: m.names.join(', ') }), true)
         break
       case 'error':
         this.planning = false

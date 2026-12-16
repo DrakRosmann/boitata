@@ -101,8 +101,10 @@ impl LinkConfig {
 fn one_of(what: &str, list: &[&'static str], v: &str) -> Result<String, String> {
     list.iter().find(|k| **k == v).map(|k| k.to_string()).ok_or_else(|| format!("{what} do simulador: valor inválido {v:?}"))
 }
-const PRESETS: [&str; 6] = ["modelo", "alta_potencia", "universitario", "sondagem", "balao", "nave"];
-const FAILS: [&str; 7] = ["ignition", "drogue", "main", "baro", "gps", "continuity", "radio"];
+const PRESETS: [&str; 15] = [
+    "iniciante", "modelo", "alta_potencia", "dois_estagios", "universitario", "sondagem_leve", "sondagem", "balao", "nave", "observacao", "geo", "lua", "lua_passagem", "marte", "venus",
+];
+const FAILS: [&str; 8] = ["ignition", "drogue", "main", "baro", "gps", "continuity", "radio", "reset"];
 
 /// Argumentos do veículo simulado. `profile`: arquivo com o perfil da estação ("meu").
 fn sim_args(preset: &str, time_scale: Option<f64>, fail: &[String], profile: Option<String>, site: Option<(f64, f64, f64)>) -> Result<Vec<String>, String> {

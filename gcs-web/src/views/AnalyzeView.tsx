@@ -13,14 +13,15 @@ import { liftoffAt } from './FlyView'
 
 export function AnalyzeView() {
   useChannels('ui')
-  const [pg, setPg] = useState<'flight' | 'log'>('flight')
+  const [pg, setPg] = useState<'flight' | 'log' | 'onboard'>('flight')
   return (
     <div className="page">
       <nav className="pnav"><div className="ph">{tr('Analisar')}</div>
         <button className={pg === 'flight' ? 'on' : ''} onClick={() => setPg('flight')}>{tr('Este voo')}</button>
         <button className={pg === 'log' ? 'on' : ''} onClick={() => setPg('log')}>{tr('Diário de voos')}</button>
+        <button className={pg === 'onboard' ? 'on' : ''} onClick={() => setPg('onboard')}>{tr('Gravação de bordo')}</button>
       </nav>
-      <div className="pbody">{pg === 'flight' ? <ThisFlight /> : <Logbook />}</div>
+      <div className="pbody">{pg === 'flight' ? <ThisFlight /> : pg === 'log' ? <Logbook /> : <Onboard />}</div>
     </div>
   )
 }
@@ -101,9 +102,42 @@ function Logbook() {
             <Stat k={tr('Pousou a')} v={x.landing_dist !== null ? fmtDist(x.landing_dist) : '—'} />
           </div>
           <textarea className="lines" rows={2} defaultValue={x.notes} placeholder={tr('Anotações do voo')} aria-label={tr('Anotações do voo')} onBlur={(e) => e.target.value !== x.notes && station.send({ cmd: 'flight_note', n: x.n, text: e.target.value })} />
-          <div className="brow pad">{x.landing && <code>{x.landing[0].toFixed(6)}, {x.landing[1].toFixed(6)}</code>}{x.log_file && <code title={x.log_file}>{x.log_file.split(/[\\/]/).pop()}</code>}<span className="sp" /><Confirm ask={tr('Apagar mesmo?')} onConfirm={() => station.send({ cmd: 'flight_delete', n: x.n })}>{tr('Apagar do diário')}</Confirm></div>
+          <div className="brow pad">{x.landing && <code>{x.landing[0].toFixed(6)}, {x.landing[1].toFixed(6)}</code>}{x.log_file && <code title={x.log_file}>{x.log_file.split(/[\\/]/).pop()}</code>}{x.onboard_file && <code title={x.onboard_file}>{tr('de bordo')}: {x.onboard_file.split(/[\\/]/).pop()}</code>}<span className="sp" /><Confirm ask={tr('Apagar mesmo?')} onConfirm={() => station.send({ cmd: 'flight_delete', n: x.n })}>{tr('Apagar do diário')}</Confirm></div>
         </div>
       ))}
+    </>
+  )
+}
+
+const kb = (b: number) => (b >= 1e6 ? `${num(b / 1e6, 1)} MB` : `${num(b / 1e3, 0)} kB`)
+
+/** Voos na memória do veículo: baixa pelo rádio depois do pouso. */
+function Onboard() {
+  useChannels('onboard', 'telemetry')
+  const o = station.onboard
+  const on = station.canCommand
+  const flying = station.telem?.kind !== 'spacecraft' && !['Ground', 'Landed'].includes(station.telem?.state ?? '')
+  const d = o?.download
+  return (
+    <>
+      <h2>{tr('Gravação de bordo')}</h2>
+      <p className="desc">{tr('O computador de bordo grava o voo inteiro na memória dele, mesmo com o rádio fora. Depois do pouso, baixe por aqui: o arquivo entra no diário e pode ser reproduzido.')}</p>
+      {!o || !o.total ? <p className="hint">{station.live ? tr('Este veículo não tem memória de voo ou ainda não respondeu.') : tr('Sem veículo conectado.')}</p> : (
+        <div className="card flight">
+          <h3>{tr('{u} de {t} ocupados', { u: kb(o.used), t: kb(o.total) })}</h3>
+          <div className="meter"><i style={{ width: `${Math.min(100, (o.used / o.total) * 100)}%` }} /></div>
+          {o.used > o.total * 0.7 && <p className="warnbox">{tr('Memória quase cheia: baixe os voos e apague antes do próximo.')}</p>}
+          {!o.flights.length && <p className="hint">{tr('Nenhum voo gravado.')}</p>}
+          {[...o.flights].reverse().map((f) => (
+            <div key={f.n} className="avrow obrow"><span>{tr('Gravação {n}', { n: f.n })}</span><small>{kb(f.bytes)}</small><span className="sp" />
+              {d?.n === f.n ? <><progress value={d.done} max={d.total} aria-label={tr('Baixando')} /><small>{num((d.done / Math.max(1, d.total)) * 100, 0)}%</small><button className="btn" onClick={() => station.send({ cmd: 'onboard_cancel' })}>{tr('Parar')}</button></>
+                : <button className="btn" disabled={!on || !!d || flying} onClick={() => station.send({ cmd: 'onboard_fetch', n: f.n })}><Icon.download />{tr('Baixar')}</button>}
+            </div>
+          ))}
+          <div className="brow pad"><span className="sp" /><Confirm className="btn danger" disabled={!on || !!d || flying || !o.flights.length} ask={tr('Apagar tudo da memória?')} onConfirm={() => station.send({ cmd: 'onboard_erase' })}>{tr('Apagar a memória do veículo')}</Confirm></div>
+          {flying && <p className="hint">{tr('Só no chão e desarmado.')}</p>}
+        </div>
+      )}
     </>
   )
 }

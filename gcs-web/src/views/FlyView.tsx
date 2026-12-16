@@ -103,6 +103,7 @@ function Recovery() {
             <button className="btn" onClick={() => void navigator.clipboard?.writeText(`${target.lat.toFixed(6)}, ${target.lon.toFixed(6)}`).then(() => station.addLog('ok', tr('Coordenadas copiadas'), true))}>{tr('Copiar')}</button>
             <a className="btn" href={gmaps!} target="_blank" rel="noreferrer">{tr('Mapa')}</a></div>
           {t.landing && <div className="kv"><span>{tr('Chega ao chão em')}</span><b>{fmtDuration(t.landing.eta)}</b></div>}
+          {t.impact && <div className="kv crit"><span>{tr('Se nada abrir, cai em')}</span><b>{fmtDuration(t.impact.eta)} · {num(t.impact.v, 0)} m/s{t.impact.dist !== null ? ` · ${fmtDist(t.impact.dist)}` : ''}</b></div>}
           <div className="kv"><span>{tr('Da rampa até o veículo')}</span><b>{t.dist !== null ? `${fmtDist(t.dist)} · ${num(t.bearing ?? 0, 0)}° ${cardinal(t.bearing ?? 0)}` : '—'}</b></div>
           {t.look && <div className="kv"><span>{tr('Antena: azimute e elevação')}</span><b>{num(t.look.az, 0)}° · {num(t.look.el, 0)}°</b></div>}
           {me

@@ -1,5 +1,7 @@
 // Nomes legíveis para os identificadores que vêm do veículo e da ponte.
 
+import type { Mission } from '../types'
+import type { BodyId } from './astro'
 import { t, tk } from './i18n'
 
 const of = (m: Record<string, string>) => (k: string | null | undefined) => (k ? (m[k] ? t(m[k]) : k) : '—')
@@ -14,6 +16,7 @@ export const EVENT: Record<string, string> = {
   Staging: tk('Separação de estágio'), StageIgnition: tk('Ignição do estágio'), Apogee: tk('Apogeu'), DrogueCmd: tk('Comando do piloto'), DrogueOk: tk('Piloto aberto'),
   MainCmd: tk('Comando do principal'), MainOk: tk('Principal aberto'), Landed: tk('Pouso'), Burst: tk('Início da descida'), Cutdown: tk('Linha cortada'),
   ModeChange: tk('Mudança de modo'), LowBattery: tk('Bateria baixa'), BackupTimer: tk('Temporizador de reserva'), ManualDeploy: tk('Abertura à mão'), SafeMode: tk('Entrou em modo seguro'),
+  Resumed: tk('Computador reiniciou em voo e continuou'),
 }
 export const CRITERION: Record<string, string> = {
   link: tk('Telemetria'), sensors: tk('Sensores de bordo'), battery: tk('Bateria de bordo'), gps: tk('Satélites de GPS'), logging: tk('Gravação a bordo'),
@@ -38,7 +41,7 @@ export const WARNING: Record<string, string> = {
 }
 export const CMD: Record<string, string> = {
   Ping: 'Ping', Arm: tk('Armar'), Disarm: tk('Desarmar'), Deploy: tk('Abrir paraquedas'), ParamSet: tk('Gravar parâmetro'), ParamList: tk('Ler parâmetros'), Buzzer: tk('Apito'),
-  Zero: tk('Zerar altitude'), Reboot: tk('Reiniciar'), Cutdown: tk('Cortar a linha'), SetMode: tk('Mudar modo'), Payload: tk('Carga útil'),
+  Zero: tk('Zerar altitude'), Reboot: tk('Reiniciar'), Cutdown: tk('Cortar a linha'), SetMode: tk('Mudar modo'), Payload: tk('Carga útil'), LogRead: tk('Ler a gravação de bordo'), LogErase: tk('Apagar a gravação de bordo'),
   PadArm: tk('Armar a caixa'), PadDisarm: tk('Desarmar a caixa'), PadFire: tk('Ignição'), PadSiren: tk('Sirene'),
 }
 export const RESULT: Record<string, string> = { Ok: tk('feito'), Denied: tk('recusado'), Invalid: tk('inválido'), Unknown: tk('comando desconhecido'), Timeout: tk('sem resposta do veículo') }
@@ -56,7 +59,13 @@ export const PARAM: Record<string, string> = {
 export const PRESET: Record<string, string> = {
   modelo: tk('Modelo pequeno (motor C)'), alta_potencia: tk('Alta potência (K)'), universitario: tk('Foguete universitário de 3 km'), sondagem: tk('Foguete de sondagem, 2 estágios'),
   balao: tk('Sonda em balão, 30 km'), nave: tk('CubeSat em órbita baixa'),
+  iniciante: tk('Primeiro foguete (motor C)'), dois_estagios: tk('Alta potência, dois estágios (L e K)'), sondagem_leve: tk('Sondagem leve, 55 km'),
+  observacao: tk('Observação da Terra, heliossíncrona'), geo: tk('Satélite geoestacionário'), lua: tk('Sonda em órbita da Lua'), lua_passagem: tk('Passagem pela Lua'),
+  marte: tk('Sonda em órbita de Marte'), venus: tk('Sonda em órbita de Vênus'),
 }
+
+export const BODY_NAME: Record<BodyId, string> = { earth: t('Terra'), moon: t('Lua'), sun: t('Sol'), mars: t('Marte'), venus: t('Vênus') }
+export const MISSION: Record<Mission, string> = { earth: tk('Órbita da Terra'), geo: tk('Geoestacionária'), moon: tk('Lua'), mars: tk('Marte'), venus: tk('Vênus') }
 
 export const stateName = of(STATE)
 export const eventName = of(EVENT)
@@ -70,4 +79,4 @@ export const presetName = of(PRESET)
 /** Mensagens da ponte que citam um critério ficam com o nome legível. */
 export const bridgeError = (m: string) => m.replace(/critério não atendido: (\w+)/, (_, id: string) => t('critério não atendido: {c}', { c: criterionName(id) }))
 /** Classe de evento para a cor da lista. */
-export const eventLevel = (c: string) => (c === 'LowBattery' || c === 'BackupTimer' || c === 'SafeMode' || c === 'ManualDeploy' ? 'warn' : c === 'Landed' || c === 'DrogueOk' || c === 'MainOk' || c === 'Liftoff' ? 'ok' : '')
+export const eventLevel = (c: string) => (c === 'LowBattery' || c === 'Resumed' || c === 'BackupTimer' || c === 'SafeMode' || c === 'ManualDeploy' ? 'warn' : c === 'Landed' || c === 'DrogueOk' || c === 'MainOk' || c === 'Liftoff' ? 'ok' : '')

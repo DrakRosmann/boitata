@@ -9,6 +9,22 @@ export interface Chute { diameter_m: number; cd: number }
 export interface Stage { dry_kg: number; motor: Motor; diameter_m: number; cd: number; delay_s: number }
 export type Kind = 'rocket' | 'probe' | 'spacecraft'
 
+export type Mission = 'earth' | 'geo' | 'moon' | 'mars' | 'venus'
+export interface Engine { name: string; thrust_n: number; isp_s: number }
+export interface SpaceStage { dry_kg: number; prop_kg: number; engine: Engine }
+/** Estado (TEME, km e km/s) e queimas em m/s: progrado, normal e radial. */
+export interface SavedPlan { t0: number; r: [number, number, number]; v: [number, number, number]; nodes: { t: number; dv: [number, number, number] }[] }
+export interface Space {
+  name: string; tle1: string; tle2: string
+  mission: Mission
+  parking: { perigee_km: number; apogee_km: number; inc: number; raan: number; argp: number; epoch_ms: number }
+  /** Alturas no destino, km; sem `ap`, só passa. */
+  capture: { pe: number; ap: number | null }
+  payload_kg: number
+  stages: SpaceStage[]
+  plan: SavedPlan | null
+}
+
 export interface Profile {
   name: string
   kind: Kind
@@ -16,7 +32,7 @@ export interface Profile {
   rocket: { stages: Stage[]; payload_kg: number; drogue: Chute; main: Chute }
   recovery: { main_alt: number; drogue_alt: number; drogue_delay: number }
   balloon: { payload_kg: number; ascent_rate: number; burst_alt: number; chute: Chute }
-  space: { name: string; tle1: string; tle2: string }
+  space: Space
 }
 
 export interface LaunchConfig {
@@ -28,6 +44,8 @@ export interface LaunchConfig {
   min_sats: number
   require_log: boolean
   safe_radius: number
+  /** A área vale também para a queda sem paraquedas. */
+  safe_ballistic: boolean
   checklist: string[]
   polls: string[]
 }
@@ -60,6 +78,7 @@ export interface LaunchMsg {
 
 export interface Look { az: number; el: number; range_km: number; range_rate: number }
 export interface SatNow {
+  r: [number, number, number]; v: [number, number, number]
   lat: number; lon: number; alt_km: number; speed: number; sunlit: boolean
   look: Look | null; doppler: number | null; freq_mhz: number; next_aos: number | null; next_los: number | null
 }
@@ -87,6 +106,8 @@ export interface Telemetry {
   pressure: number | null; sats: number; fix: number; pos_at: number | null
   dist: number | null; bearing: number | null; look: { az: number; el: number; range: number } | null
   landing: (LatLon & { eta: number; dist: number | null }) | null
+  /** Onde cai se nada abrir. */
+  impact: (LatLon & { eta: number; v: number; dist: number | null }) | null
   loss: number; rate: number; received: number; lost: number
   pad: Pad | null
   env: { temp: number | null; humidity: number | null; uv: number | null; radiation: number | null; light: number | null } | null
@@ -108,19 +129,27 @@ export interface Plan {
   points: [number, number][]
   center: [number, number]; r50: number; r95: number; max_range: number
   warnings: { id: string; level: 'warn' | 'crit'; value: number; limit: number }[]
+  ballistic: Ballistic | null
 }
+/** Queda sem paraquedas: onde, com que velocidade e a energia do impacto. */
+export interface Ballistic {
+  impact: [number, number]; dist: number; bearing: number; flight_s: number; v: number; mass: number; energy_kj: number
+  points: [number, number][]; center: [number, number]; r95: number; max_range: number
+}
+/** Voos guardados na memória do veículo. */
+export interface OnboardMsg { total: number; used: number; flights: { n: number; bytes: number }[]; download: { n: number; done: number; total: number } | null }
 
 export interface Pass { aos: number; los: number; tca: number; max_el: number; az_aos: number; az_los: number; sunlit: boolean; track: [number, number, number][] }
-export interface OrbitMsg { name: string | null; tle: [string, string] | null; onboard: boolean; passes: Pass[]; ground: [number, number, number][] }
+export interface OrbitMsg { name: string | null; tle: [string, string] | null; onboard: boolean; planned: boolean; passes: Pass[]; ground: [number, number, number][] }
 
 export interface Flight {
   n: number; at: number; vehicle: string; kind: string; max_alt: number; max_v: number; max_g: number; duration_s: number
-  predicted_apogee: number | null; landing: [number, number] | null; landing_dist: number | null; outcome: string; log_file: string | null; notes: string
+  predicted_apogee: number | null; landing: [number, number] | null; landing_dist: number | null; outcome: string; log_file: string | null; onboard_file: string | null; notes: string
 }
 
 export interface ReplayState { file: string; t: number; duration: number; speed: number; paused: boolean; start_ms: number }
 export interface ParamDef { name: string; default: number; min: number; max: number }
-export interface Hello { bridge: string; version: string; link: string; replay: boolean; log_file: string | null; presets: { id: string; profile: Profile }[]; motors: Motor[] }
+export interface Hello { bridge: string; version: string; link: string; replay: boolean; log_file: string | null; presets: { id: string; profile: Profile }[]; motors: Motor[]; engines: Engine[] }
 
 export type ServerMessage =
   | ({ type: 'hello' } & Hello)
@@ -136,6 +165,7 @@ export type ServerMessage =
   | { type: 'param'; name: string; value: number }
   | { type: 'plan'; plan: Plan | null; error?: string | null }
   | ({ type: 'orbit' } & OrbitMsg)
+  | ({ type: 'onboard' } & OnboardMsg)
   | { type: 'flights'; flights: Flight[] }
   | ({ type: 'replay' } & ReplayState)
   | { type: 'notice'; key: string; names: string[] }

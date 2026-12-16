@@ -383,6 +383,32 @@ export function closest(path: Point[], b: BodyId): Approach | null {
   return { body: b, t, alt: f(t) - BODY[b].radius, v: norm(relative(s, b, t).v) }
 }
 
+// Trechos já voados: ao arrastar uma queima só os que vêm depois dela mudam.
+type Flown = { points: Point[]; hit: Trajectory['end'] }
+const flown = new Map<string, Flown>()
+function flyLeg(s: State, t: number, to: number): Flown {
+  const key = [...s.r, ...s.v, t, to].join()
+  const old = flown.get(key)
+  if (old) return old
+  let hit: Trajectory['end'] = null
+  const points = propagate(s, t, to, {
+    maxSteps: 150_000,
+    stop: (p) => {
+      for (const b of near(p)) {
+        if (norm(sub(p.r, position(b, p.t))) - BODY[b].radius < BODY[b].air) {
+          hit = { t: p.t, body: b, kind: BODY[b].air ? 'entry' : 'impact', v: norm(relative(p, b, p.t).v) }
+          return true
+        }
+      }
+      return false
+    },
+  })
+  const out = { points, hit }
+  flown.set(key, out)
+  if (flown.size > 40) flown.delete(flown.keys().next().value!)
+  return out
+}
+
 /** Voa o plano: cada trecho até a próxima queima e, no fim, uma volta ou até onde interessa. */
 export function fly(plan: FlightPlan, target: BodyId | null = null): Trajectory {
   const out: Trajectory = { legs: [], nodes: [], approaches: [], end: null }
@@ -394,16 +420,7 @@ export function fly(plan: FlightPlan, target: BodyId | null = null): Trajectory 
     const el = elements(relative(s, body, t), body)
     const last = i === nodes.length
     const to = last ? t + horizon(el, body, !!left) : nodes[i].t
-    let hit: Trajectory['end'] = null
-    const low = (p: Point) => {
-      for (const b of near(p)) {
-        const d = norm(sub(p.r, position(b, p.t))) - BODY[b].radius
-        // Subindo da superfície ou acima do ar: segue.
-        if (d < BODY[b].air) { hit = { t: p.t, body: b, kind: BODY[b].air ? 'entry' : 'impact', v: norm(relative(p, b, p.t).v) }; return true }
-      }
-      return false
-    }
-    const points = propagate(s, t, to, { stop: low })
+    const { points, hit } = flyLeg(s, t, to)
     out.legs.push({ points, body, start: el })
     if (left) {
       const a = closest(points, left)
@@ -454,8 +471,10 @@ export function nextAt(s: State, t: number, where: 'pe' | 'ap' | 'node', body: B
   const high = [-e0.argp, 180 - e0.argp].map((x) => cos(x * RAD))
   let dt = where === 'pe' ? wait(0) : where === 'ap' ? wait(180) : e0.e > 0.05 ? nodes[high[0] < high[1] ? 0 : 1] : Math.min(...nodes)
   if (dt < 60) dt += e0.period
-  const path = propagate(s, t, t + dt * 1000)
-  return path[path.length - 1]
+  let p = last(propagate(s, t, t + dt * 1000))
+  // O achatamento da Terra adianta ou atrasa o cruzamento: acerta pelo que falta.
+  if (where === 'node') for (let i = 0; i < 2; i++) { const q = relative(p, body, p.t); p = last(propagate(p, p.t, p.t - (q.r[2] / q.v[2]) * 1000)) }
+  return p
 }
 
 const speedAt = (r: number, a: number, mu: number) => sqrt(mu * (2 / r - 1 / a))
@@ -488,12 +507,22 @@ export function plane(p: State, inc: number, alt: number | null = null, body: Bo
 export function hohmann(s: State, t: number, alt: number): Node[] {
   const e = elements(s)
   // Sobe do perigeu ou desce do apogeu.
-  const p = e.e < 0.005 ? { t: t + 600_000, ...last(propagate(s, t, t + 600_000)) } : nextAt(s, t, alt > e.ap ? 'pe' : 'ap')
+  const p = e.e < 0.005 ? last(propagate(s, t, t + 600_000)) : nextAt(s, t, alt > e.ap ? 'pe' : 'ap')
   const a: Node = { t: p.t, dv: raise(p, alt, 'earth') }
   const q = nextAt(burn(p, p, a.dv), p.t, alt > norm(p.r) - BODY.earth.radius ? 'ap' : 'pe')
   return [a, { t: q.t, dv: circularize(q, 'earth') }]
 }
 const last = <T,>(a: T[]) => a[a.length - 1]
+
+/** Leva à órbita geoestacionária (sem escolher a longitude): o plano se corrige lá em cima, onde custa menos. */
+export function toGeo(s: State, t: number): Node[] {
+  const geo = 35_786, p = nextAt(s, t, 'node')
+  if (norm(p.r) - BODY.earth.radius > 25_000) return [{ t: p.t, dv: plane(p, 0, geo) }]
+  // Órbita baixa: sobe num cruzamento do equador, para o apogeu cair em outro.
+  const a: Node = { t: p.t, dv: raise(p, geo, 'earth') }
+  const q = nextAt(burn(p, p, a.dv), p.t, 'node')
+  return [a, { t: q.t, dv: plane(q, 0, geo) }]
+}
 
 /** Velocidade em `r` que escapa na direção `out` com `vinf` (Battin). */
 function escapeVelocity(r: V3, out: V3, vinf: number, mu: number): V3 {
@@ -528,28 +557,49 @@ function captureDv(vinf: number, c: Capture, b: BodyId) {
  * ao lado dele (a distância de impacto da hipérbole), onde a conta é quase linear, e depois corrige
  * a mira pelo que a trajetória completa faz.
  */
-function aim(s: State, t: number, v: V3, body: BodyId, arrive: number, pe: number): V3 | null {
+function aim(s: State, t: number, v: V3, body: BodyId, arrive: number, pe: number, free = false): V3 | null {
   const { mu, radius } = BODY[body]
-  const rp = radius + pe
-  const miss = (v: V3) => sub(last(propagate({ r: s.r, v }, t, arrive, { skip: body })).r, position(body, arrive))
+  const rp = radius + pe, close = body === 'moon' ? 0.5 : 5
+  const impact = (x: number, vi: number) => sqrt(x * x + (2 * mu * x) / (vi * vi))
+  const arrival = (v: V3) => relative(last(propagate({ r: s.r, v }, t, arrive, { skip: body })), body, arrive)
+  const sideOf = (v: V3) => unit(cross(v, cross(position(body, arrive), velocity(body, arrive))))
+  const bump = (i: number): V3 => { const w: V3 = [...v]; w[i] += 1e-6; return w }
+  // Passo longe demais sai da região em que a conta vale.
+  const move = (d: V3, lim: number) => { const n = norm(d); v = add(v, n > lim ? mul(d, lim / n) : d) }
+  /** Chega ao ponto certo na hora marcada: três condições, três incógnitas. */
+  const meet = (scale: number) => {
+    const a = arrival(v), goal = mul(sideOf(a.v), impact(rp, norm(a.v)) * scale)
+    for (let k = 0; k < 12; k++) {
+      const r = arrival(v).r, m = sub(r, goal)
+      if (norm(m) < close) break
+      const step = solve([0, 1, 2].map((i) => mul(sub(arrival(bump(i)).r, r), 1e6)) as [V3, V3, V3], mul(m, -1))
+      if (!step) return false
+      move(step, 0.15)
+    }
+    return true
+  }
+  /** Hora livre: só o lado por onde passa importa, e a queima muda o mínimo. */
+  const pass = (scale: number) => {
+    for (let k = 0; k < 40; k++) {
+      const a = arrival(v)
+      const late = -dot(a.r, a.v) / dot(a.v, a.v)
+      if (abs(late) > 120) { arrive = Math.max(t + 3_600_000, arrive + Math.max(-0.5 * DAY, Math.min(0.5 * DAY, late * 1000))); if (k % 3) continue }
+      const dir = unit(a.v), x = sideOf(a.v), y = cross(dir, x), goal = impact(rp, norm(a.v)) * scale
+      const ex = dot(a.r, x) - goal, ey = dot(a.r, y)
+      if (Math.hypot(ex, ey) < close && abs(late) < 120) return true
+      const J = [0, 1, 2].map((i) => sub(arrival(bump(i)).r, a.r))
+      const jx = J.map((d) => dot(d, x) * 1e6) as V3, jy = J.map((d) => dot(d, y) * 1e6) as V3
+      const A = dot(jx, jx), B = dot(jx, jy), C = dot(jy, jy), det = A * C - B * B
+      if (!(det > 0)) return false
+      const p = (-ex * C + ey * B) / det, q = (-ey * A + ex * B) / det
+      move(add(mul(jx, p), mul(jy, q)), 0.04)
+    }
+    return true
+  }
   let scale = 1
   let prev: [number, number] | null = null
-  for (let pass = 0; pass < 10; pass++) {
-    const a = last(propagate({ r: s.r, v }, t, arrive, { skip: body }))
-    const rel = sub(a.v, velocity(body, arrive)), vi = norm(rel)
-    const side = unit(cross(rel, cross(position(body, arrive), velocity(body, arrive))))
-    const goal = mul(side, rp * sqrt(1 + (2 * mu) / (rp * vi * vi)) * scale)
-    for (let k = 0; k < 12; k++) {
-      const m = sub(miss(v), goal)
-      if (norm(m) < (body === 'moon' ? 0.5 : 5)) break
-      const h = 1e-6
-      const J = [0, 1, 2].map((i) => { const w: V3 = [...v]; w[i] += h; return mul(sub(miss(w), add(m, goal)), 1 / h) })
-      const step = solve(J as [V3, V3, V3], mul(m, -1))
-      if (!step) return null
-      // Passo longe demais sai da região em que a conta vale.
-      const n = norm(step), lim = 0.15
-      v = add(v, n > lim ? mul(step, lim / n) : step)
-    }
+  for (let n = 0; n < 10; n++) {
+    if (!(free ? pass : meet)(scale) || !v.every(isFinite)) return null
     // Dentro da esfera de influência a hipérbole já diz o periapse, mesmo quando ele cai abaixo do
     // chão; passando por fora, vale a distância medida.
     const path = propagate({ r: s.r, v }, t, arrive + (body === 'moon' ? 3 : 10) * DAY, { stop: (p) => norm(sub(p.r, position(body, p.t))) < BODY[body].soi / 6 })
@@ -563,9 +613,8 @@ function aim(s: State, t: number, v: V3, body: BodyId, arrive: number, pe: numbe
     }
     if (abs(got - pe) < Math.max(1, pe * 0.005)) return v
     // A distância de impacto, √(rp² + 2μrp/v²), é quase linear na mira: acerta pela secante.
-    const b = (x: number) => sqrt(x * x + (2 * mu * x) / (vi * vi))
-    const y = b(Math.max(radius * 0.02, got + radius))
-    const next = prev && abs(y - prev[1]) > 1e-6 ? scale + ((b(rp) - y) * (scale - prev[0])) / (y - prev[1]) : (scale * b(rp)) / y
+    const vi = norm(arrival(v).v), y = impact(Math.max(radius * 0.02, got + radius), vi), want = impact(rp, vi)
+    const next = prev && abs(y - prev[1]) > 1e-6 ? scale + ((want - y) * (scale - prev[0])) / (y - prev[1]) : (scale * want) / y
     prev = [scale, y]
     scale = Math.max(-5, Math.min(5, next))
   }
@@ -591,6 +640,38 @@ function finish(plan: FlightPlan, body: BodyId, c: Capture, arrive: number): { p
   const p = relative(at(path, a.t), body, a.t)
   const dv = raise(p, Math.max(c.ap, c.pe), body)
   return { plan: { ...plan, nodes: [...plan.nodes, { t: a.t, dv }] }, t: a.t, dv: norm(dv) }
+}
+
+/** Estado do plano no instante da queima `i`, depois dela, e quando ele passa mais perto de `body`. */
+function afterNode(plan: FlightPlan, i: number): { s: Point; v: V3 } {
+  const t = fly({ ...plan, nodes: plan.nodes.slice(0, i) })
+  const n = plan.nodes[i], from = t.nodes[i - 1]
+  const start: State = from ? burn(from.state, relative(from.state, from.body, from.state.t), from.node.dv) : { r: plan.r, v: plan.v }
+  const s = last(propagate(start, from?.state.t ?? plan.t0, n.t, { maxSteps: 150_000 }))
+  const b = dominant(s.r, s.t)
+  return { s, v: burn(s, relative(s, b, s.t), n.dv).v }
+}
+
+/** Corrige a queima `i` para passar por `body` à altura `pe`. `null`: de lá não dá para chegar. */
+export function correct(plan: FlightPlan, i: number, body: BodyId, pe: number): V3 | null {
+  const { s, v } = afterNode(plan, i)
+  const path = propagate({ r: s.r, v }, s.t, s.t + (body === 'moon' ? 12 : 450) * DAY, { stop: (p) => dominant(p.r, p.t) === body && dot(relative(p, body, p.t).r, relative(p, body, p.t).v) > 0 })
+  const c = closest(path, body)
+  if (!c || c.alt > (body === 'moon' ? 120_000 : 40e6)) return null
+  const w = aim(s, s.t, v, body, c.t, pe, true)
+  // Solução muito longe da queima que já existe não é correção.
+  if (!w || !w.every(isFinite) || norm(sub(w, v)) > 1) return null
+  const got = closest(propagate({ r: s.r, v: w }, s.t, c.t + (body === 'moon' ? 3 : 10) * DAY), body)
+  return got && abs(got.alt - pe) < Math.max(30, pe * 0.1) ? toNode(sub(w, s.v), relative(s, dominant(s.r, s.t), s.t)) : null
+}
+
+/** Queima de captura no ponto mais baixo da passagem por `body`, depois da última queima do plano. */
+export function brake(plan: FlightPlan, body: BodyId, ap: number): Node | null {
+  const { approaches, legs } = fly(plan, body)
+  const a = approaches.find((x) => x.body === body)
+  if (!a || a.alt < 0 || a.t < legs[legs.length - 1].points[0].t) return null
+  const p = relative(at(legs[legs.length - 1].points, a.t), body, a.t)
+  return { t: a.t, dv: raise(p, Math.max(ap, a.alt), body) }
 }
 
 /** Órbita de partida: a da nave, ou uma escolhida só pela altura e inclinação. */
@@ -685,8 +766,9 @@ export function window(body: 'mars' | 'venus', depart: number, arrive: number, a
 }
 
 /** Grade de datas de saída e chegada (o gráfico "porkchop"). */
-export function porkchop(body: 'mars' | 'venus', from: number, alt: number, c: Capture, spanDays = 800, step = 10) {
-  const [lo, hi] = body === 'mars' ? [120, 420] : [80, 260]
+export function porkchop(body: 'mars' | 'venus', from: number, alt: number, c: Capture, step = 10) {
+  // Dois ciclos de janelas.
+  const [lo, hi, spanDays] = body === 'mars' ? [120, 420, 1620] : [80, 260, 1220]
   const rows: Window[] = []
   let best: Window | null = null
   for (let d = 0; d <= spanDays; d += step) for (let f = lo; f <= hi; f += step) {
@@ -731,6 +813,38 @@ export function burnCost(dv: number, mass: number, thrust: number, isp: number) 
   const ve = isp * 9.80665, used = mass * (1 - Math.exp(-dv / ve))
   return { used, seconds: thrust > 0 ? (used * ve) / thrust : Infinity }
 }
+export interface Stage { dry_kg: number; prop_kg: number; engine: { name: string; thrust_n: number; isp_s: number } }
+export interface Spent { used: number; seconds: number; /** Estágio em que a queima termina. */ stage: number; /** m/s que faltam. */ short: number; /** kg depois dela. */ mass: number }
+
+/** Reparte as queimas (m/s) pelos estágios, que se soltam quando esvaziam. */
+export function budget(payload: number, stages: Stage[], burns: number[]): { spent: Spent[]; left: number; total: number } {
+  const prop = stages.map((s) => s.prop_kg)
+  let i = 0
+  const above = (k: number) => payload + stages.slice(k).reduce((m, s, j) => m + s.dry_kg + prop[k + j], 0)
+  const total = stages.reduce((v, s, k) => v + deltaV(above(k) - s.prop_kg, s.prop_kg, s.engine.isp_s), 0)
+  const spent = burns.map((dv) => {
+    let used = 0, seconds = 0
+    while (dv > 1e-9 && i < stages.length) {
+      const { isp_s, thrust_n } = stages[i].engine, m = above(i)
+      const c = burnCost(dv, m, thrust_n, isp_s)
+      if (c.used <= prop[i]) {
+        prop[i] -= c.used; used += c.used; seconds += c.seconds; dv = 0
+      } else {
+        const can = deltaV(m - prop[i], prop[i], isp_s)
+        used += prop[i]; seconds += burnCost(can, m, thrust_n, isp_s).seconds; dv -= can
+        prop[i] = 0
+        // O último não se solta: a nave é ele.
+        if (i === stages.length - 1) break
+        i++
+      }
+    }
+    return { used, seconds, stage: Math.min(i, stages.length - 1), short: dv > 1e-6 ? dv : 0, mass: stages.length ? above(i) : payload }
+  })
+  let left = 0
+  for (let k = i; k < stages.length; k++) left += deltaV(above(k) - prop[k], prop[k], stages[k].engine.isp_s)
+  return { spent, left, total }
+}
+
 /** Δv que o propelente dá, m/s. */
 export const deltaV = (dry: number, prop: number, isp: number) => isp * 9.80665 * Math.log((dry + prop) / dry)
 

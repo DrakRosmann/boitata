@@ -70,6 +70,7 @@ export function MapView() {
     const veh = new Marker({ element: el('veh-marker', `<div class="ring"></div><div class="glyph">${ROCKET}</div><div class="lbl"></div>`) })
     const pad = new Marker({ element: el('pad-marker', '<i></i>'), draggable: false })
     const land = new Marker({ element: el('land-marker', '<i></i><span></span>') })
+    const hit = new Marker({ element: el('hit-marker', '<i>✕</i><span></span>') })
     const me = new Marker({ element: el('me-marker', '') })
     const show = (m: Marker, p: LatLon | null | undefined) => {
       if (!p) return m.remove()
@@ -119,11 +120,15 @@ export function MapView() {
         const l = t?.landing
         show(land, l)
         if (l) land.getElement().querySelector('span')!.textContent = tr('pouso em {s} s', { s: Math.round(l.eta) })
+        const x = orbit ? null : t?.impact
+        show(hit, x)
+        if (x) hit.getElement().querySelector('span')!.textContent = tr('sem paraquedas: {s} s, {v} m/s', { s: Math.round(x.eta), v: Math.round(x.v) })
         const site = station.station?.site
         const to = l ?? (t?.state === 'Landed' ? p : null)
         set('aim', p && !orbit ? fc([
           ...(site ? [line([[site.lon, site.lat], [p.lon, p.lat]], { k: 'site' })] : []),
           ...(l ? [line([[p.lon, p.lat], [l.lon, l.lat]], { k: 'land' })] : []),
+          ...(x ? [line([[p.lon, p.lat], [x.lon, x.lat]], { k: 'hit' })] : []),
           ...(station.me && to ? [line([[station.me.lon, station.me.lat], [to.lon, to.lat]], { k: 'me' })] : []),
         ]) : EMPTY)
         if (orbit && t?.sat) set('foot', fc(splitDateline(ring(t.sat, footprint(t.sat.alt_km), 180)).map((c) => line(c))))
@@ -141,12 +146,15 @@ export function MapView() {
         const on = p && (station.view === 'plan' || station.view === 'fly')
         const full = station.view === 'plan'
         set('plan', on ? fc([line(p.track.map((q) => [q.lon, q.lat]))]) : EMPTY)
-        set('points', on && full ? fc(p.points.map(([lat, lon]) => ({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [lon, lat] } }))) : EMPTY)
+        const dots = (pts: [number, number][], k: string) => pts.map(([lat, lon]): GeoJSON.Feature => ({ type: 'Feature', properties: { k }, geometry: { type: 'Point', coordinates: [lon, lat] } }))
+        set('points', on && full ? fc([...dots(p.points, 'land'), ...dots(p.ballistic?.points ?? [], 'hit')]) : EMPTY)
         const areas: GeoJSON.Feature[] = []
         if (on) {
           const c = { lat: p.center[0], lon: p.center[1] }
           areas.push(poly(ring(c, p.r95), { k: 'r95', label: '95%' }))
           if (full) areas.push(poly(ring(c, p.r50), { k: 'r50', label: '50%' }))
+          const b = p.ballistic
+          if (b) areas.push(poly(ring({ lat: b.center[0], lon: b.center[1] }, b.r95), { k: 'hit', label: tr('sem paraquedas, 95%') }))
         }
         if (s?.site && s.launch.safe_radius > 0 && station.view !== 'orbit') areas.push(poly(ring(s.site, s.launch.safe_radius), { k: 'safe', label: tr('área de segurança') }))
         set('areas', fc(areas))
@@ -164,6 +172,7 @@ export function MapView() {
         }
         map.getCanvas().style.cursor = station.picking ? 'crosshair' : ''
         const world = station.view === 'orbit'
+        if (loaded) map.setProjection({ type: world && station.settings.world === 'globe' ? 'globe' : 'mercator' })
         if (world && !wasWorld) map.easeTo({ center: [s?.lon ?? 0, 10], zoom: 1.6, duration: 700 })
         else if (!world && wasWorld && s) map.easeTo({ center: [s.lon, s.lat], zoom: 14, duration: 700 })
         wasWorld = world
@@ -181,14 +190,14 @@ export function MapView() {
 
     map.on('load', () => {
       for (const id of ['areas', 'points', 'plan', 'ground', 'foot', 'aim', 'track']) map.addSource(id, { type: 'geojson', data: EMPTY })
-      const color = (d: string) => ['match', ['get', 'k'], 'safe', '#2fcf5f', d] as unknown as string
-      map.addLayer({ id: 'areas-f', type: 'fill', source: 'areas', filter: ['!=', ['get', 'k'], 'safe'], paint: { 'fill-color': '#ffb454', 'fill-opacity': 0.1 } })
+      const color = (d: string) => ['match', ['get', 'k'], 'safe', '#2fcf5f', 'hit', '#ff5c6c', d] as unknown as string
+      map.addLayer({ id: 'areas-f', type: 'fill', source: 'areas', filter: ['!=', ['get', 'k'], 'safe'], paint: { 'fill-color': color('#ffb454'), 'fill-opacity': 0.1 } })
       map.addLayer({ id: 'areas-l', type: 'line', source: 'areas', paint: { 'line-color': color('#ffb454'), 'line-width': 1.8, 'line-dasharray': [3, 2] } })
-      map.addLayer({ id: 'points', type: 'circle', source: 'points', paint: { 'circle-radius': 2.6, 'circle-color': '#ffb454', 'circle-opacity': 0.75, 'circle-stroke-width': 0.5, 'circle-stroke-color': '#14171c' } })
+      map.addLayer({ id: 'points', type: 'circle', source: 'points', paint: { 'circle-radius': 2.6, 'circle-color': color('#ffb454'), 'circle-opacity': 0.75, 'circle-stroke-width': 0.5, 'circle-stroke-color': '#14171c' } })
       map.addLayer({ id: 'plan', type: 'line', source: 'plan', paint: { 'line-color': '#ffffff', 'line-width': 2, 'line-dasharray': [2, 2], 'line-opacity': 0.8 } })
       map.addLayer({ id: 'ground', type: 'line', source: 'ground', paint: { 'line-color': '#ffb454', 'line-width': 2 } })
       map.addLayer({ id: 'foot', type: 'line', source: 'foot', paint: { 'line-color': '#ffffff', 'line-width': 1.2, 'line-opacity': 0.7 } })
-      map.addLayer({ id: 'aim', type: 'line', source: 'aim', paint: { 'line-color': ['match', ['get', 'k'], 'me', '#58a6ff', 'land', '#ff8a3d', '#ffffff'] as unknown as string, 'line-width': ['match', ['get', 'k'], 'me', 3, 1.5] as unknown as number, 'line-dasharray': [2, 2], 'line-opacity': ['match', ['get', 'k'], 'site', 0.4, 0.9] as unknown as number } })
+      map.addLayer({ id: 'aim', type: 'line', source: 'aim', paint: { 'line-color': ['match', ['get', 'k'], 'me', '#58a6ff', 'land', '#ff8a3d', 'hit', '#ff5c6c', '#ffffff'] as unknown as string, 'line-width': ['match', ['get', 'k'], 'me', 3, 1.5] as unknown as number, 'line-dasharray': [2, 2], 'line-opacity': ['match', ['get', 'k'], 'site', 0.4, 0.9] as unknown as number } })
       map.addLayer({ id: 'track', type: 'line', source: 'track', layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': '#ff8a3d', 'line-width': 3.5 } })
       map.addLayer({ id: 'areas-t', type: 'symbol', source: 'areas', layout: { 'symbol-placement': 'line', 'text-field': ['get', 'label'], 'text-font': FONT, 'text-size': 11.5, 'symbol-spacing': 350 }, paint: { 'text-color': '#ffffff', 'text-halo-color': 'rgba(10,14,20,0.9)', 'text-halo-width': 1.5 } })
       loaded = true

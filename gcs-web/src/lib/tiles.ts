@@ -109,6 +109,19 @@ export async function clearCache() {
 let template = ''
 let saveVisited = true
 
+/** Bytes de um tile: do que está guardado ou da rede. */
+export async function tileBytes(id: TileId, signal?: AbortSignal): Promise<ArrayBuffer> {
+  const url = tileUrl(template, id)
+  const cached = await get(url)
+  if (cached) return cached
+  const r = await fetch(url, { signal })
+  if (!r.ok) throw new Error(`tile ${r.status}`)
+  const data = await r.arrayBuffer()
+  // Cópia: o MapLibre pode transferir o buffer original para outra thread.
+  if (saveVisited) void put(url, data.slice(0))
+  return data
+}
+
 /** Liga o protocolo; chamar antes de criar o mapa. */
 export function setupTiles(tpl: string, keepVisited: boolean) {
   template = tpl
@@ -117,15 +130,7 @@ export function setupTiles(tpl: string, keepVisited: boolean) {
   setupTiles.done = true
   addProtocol(TILE_PROTOCOL, async (params, abort) => {
     const [z, x, y] = params.url.slice(TILE_PROTOCOL.length + 3).split('/').map(Number)
-    const url = tileUrl(template, { z, x, y })
-    const cached = await get(url)
-    if (cached) return { data: cached }
-    const r = await fetch(url, { signal: abort.signal })
-    if (!r.ok) throw new Error(`tile ${r.status}`)
-    const data = await r.arrayBuffer()
-    // Cópia: o MapLibre pode transferir o buffer original para outra thread.
-    if (saveVisited) void put(url, data.slice(0))
-    return { data }
+    return { data: await tileBytes({ z, x, y }, abort.signal) }
   })
 }
 setupTiles.done = false

@@ -2,6 +2,7 @@
 
 import { useRef, useState } from 'react'
 import { Chart } from '../components/Chart'
+import { CraftFields } from '../components/CraftFields'
 import { NumField, Stat, TextField } from '../components/Fields'
 import { Icon } from '../components/Icons'
 import { SiteFields } from '../components/SiteFields'
@@ -47,6 +48,7 @@ export function PlanView() {
                 <NumField label={tr('Para o rumo')} unit="°" min={0} max={360} value={s.rail.azimuth} onCommit={(azimuth) => station.config({ rail: { ...s.rail, azimuth } })} />
               </div>
             )}
+            {p.kind === 'rocket' && <label className="tog"><input type="checkbox" checked={s.launch.safe_ballistic} onChange={(e) => station.config({ launch: { ...s.launch, safe_ballistic: e.target.checked } })} />{tr('A área vale também para a queda sem paraquedas')}</label>}
             <NumField label={tr('Raio da área de segurança (0 = não conferir)')} unit="m" min={0} max={1e6} value={s.launch.safe_radius} onCommit={(safe_radius) => station.config({ launch: { ...s.launch, safe_radius } })} />
           </Section>
           <Section title={tr('Veículo')} open>
@@ -60,7 +62,7 @@ export function PlanView() {
             <label className="nf"><span>{tr('Tipo')}</span>
               <select value={p.kind} onChange={(e) => set({ kind: e.target.value as Profile['kind'] })}><option value="rocket">{tr('Foguete')}</option><option value="probe">{tr('Sonda em balão')}</option><option value="spacecraft">{tr('Nave em órbita')}</option></select>
             </label>
-            {p.kind === 'spacecraft' && <p className="hint">{tr('A órbita e as passagens ficam na tela Órbita.')}</p>}
+            {p.kind === 'spacecraft' && <CraftFields sp={p.space} onChange={(space) => set({ space })} />}
             {p.kind === 'probe' && (
               <>
                 <div className="grid3">
@@ -179,7 +181,7 @@ function Result() {
   const s = station.station!
   const rocket = s.profile.kind === 'rocket'
   if (!p) return <aside className="rp plan"><div className="rp-h static">{tr('Voo previsto')}</div><div className="db"><p className="hint">{station.planError || (s.site ? tr('Calculando…') : tr('Defina o local de lançamento para calcular o voo.'))}</p></div></aside>
-  const pts = [s.site!, ...p.points.map(([lat, lon]) => ({ lat, lon })), { lat: p.landing[0], lon: p.landing[1] }]
+  const pts = [s.site!, ...p.points.map(([lat, lon]) => ({ lat, lon })), { lat: p.landing[0], lon: p.landing[1] }, ...(p.ballistic?.points.map(([lat, lon]) => ({ lat, lon })) ?? [])]
   return (
     <aside className="rp plan">
       <div className="rp-h static">{tr('Voo previsto')}<span className="sp" /><button className="btn" onClick={() => station.mapApi?.fit(pts)}><Icon.fit />{tr('Ver no mapa')}</button></div>
@@ -193,6 +195,14 @@ function Result() {
           <Stat k={tr('Pouso a')} v={fmtDist(p.landing_dist)} u={cardinal(p.landing_bearing)} /><Stat k={tr('Velocidade no pouso')} v={num(p.touchdown_v, 1)} u="m/s" />
           <Stat k={tr('Metade dos pousos em')} v={fmtDist(p.r50)} /><Stat k={tr('95% dos pousos em')} v={fmtDist(p.r95)} />
         </div>
+        {p.ballistic && <>
+          <div className="rp-h static"><i className="xmark" aria-hidden="true">✕</i>{tr('Se nada abrir')}</div>
+          <div className="vals">
+            <Stat k={tr('Cai a')} v={fmtDist(p.ballistic.dist)} u={cardinal(p.ballistic.bearing)} /><Stat k={tr('Velocidade na queda')} v={num(p.ballistic.v, 0)} u="m/s" />
+            <Stat k={tr('Energia do impacto')} v={p.ballistic.energy_kj >= 1000 ? num(p.ballistic.energy_kj / 1000, 1) : num(p.ballistic.energy_kj, p.ballistic.energy_kj < 10 ? 2 : 0)} u={p.ballistic.energy_kj >= 1000 ? 'MJ' : 'kJ'} /><Stat k={tr('95% das quedas em')} v={fmtDist(p.ballistic.r95)} />
+            <Stat k={tr('Mais longe da rampa')} v={fmtDist(p.ballistic.max_range)} cls={s.launch.safe_radius > 0 && p.ballistic.max_range > s.launch.safe_radius ? 'crit' : ''} /><Stat k={tr('Duração')} v={fmtDuration(p.ballistic.flight_s)} />
+          </div>
+        </>}
         <Chart title={tr('Altura')} unit="m" zero height={150} series={[{ name: tr('previsto'), slot: 1, pts: p.track.map((q) => [q.t, q.alt]) }]} marks={p.events.map((e) => ({ x: e.t, label: eventName(e.code) }))} />
         {rocket && <Chart title={tr('Velocidade')} unit="m/s" zero height={120} series={[{ name: tr('previsto'), slot: 1, pts: p.track.map((q) => [q.t, q.v]) }]} marks={p.events.map((e) => ({ x: e.t, label: eventName(e.code) }))} />}
         <div className="db tight">{p.events.map((e) => <div key={e.code + e.t} className="tl"><i className="done" /><span>{eventName(e.code)}</span><b>T+{num(e.t, 1)}</b><b>{fmtDist(e.alt)}</b></div>)}</div>

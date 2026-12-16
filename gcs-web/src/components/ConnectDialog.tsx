@@ -17,7 +17,7 @@ const KINDS: { kind: Kind; title: string; text: string }[] = [
   { kind: 'replay', title: tr('Reproduzir voo'), text: tr('Revê um voo gravado, sem comandar nada.') },
 ]
 const FAIL_NAME: Record<string, string> = {
-  ignition: tk('Ignitor não acende'), drogue: tk('Piloto não abre'), main: tk('Principal não abre'), baro: tk('Barômetro com defeito'), gps: tk('Sem GPS'), continuity: tk('Sem continuidade'), radio: tk('Rádio some no voo'),
+  ignition: tk('Ignitor não acende'), drogue: tk('Piloto não abre'), main: tk('Principal não abre'), baro: tk('Barômetro com defeito'), gps: tk('Sem GPS'), continuity: tk('Sem continuidade'), radio: tk('Rádio some no voo'), reset: tk('Computador reinicia em voo'),
 }
 const size = (b: number) => (b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round(b / 1e3)} kB`)
 

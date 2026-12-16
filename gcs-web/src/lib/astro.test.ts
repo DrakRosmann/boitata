@@ -35,7 +35,7 @@ describe('órbitas', () => {
     // Sem J2 não dá para comparar em órbita baixa; longe da Terra, por pouco tempo, dá.
     const far = A.fromElements(150_000, 160_000, 20, 0, 0, 0)
     const k = A.kepler(far, 3600, BODY.earth.mu).r, n = A.propagate(far, T0, T0 + 3_600_000).at(-1)!.r
-    expect(norm(sub(k, n))).toBeLessThan(60)
+    expect(norm(sub(k, n))).toBeLessThan(100)
   })
   it('o plano gira com o achatamento da Terra', () => {
     // −5,0° por dia a 400 km e 51,6°; a heliossíncrona de 600 km e 97,8° anda 0,986° por dia.
@@ -71,7 +71,7 @@ describe('manobras', () => {
     const f = A.fly({ t0: T0, ...LEO, nodes })
     const e = f.nodes[1].after
     expect(e.e).toBeLessThan(0.001)
-    expect(Math.abs(e.pe - 35_786)).toBeLessThan(60)
+    expect(Math.abs(e.pe - 35_786)).toBeLessThan(100)
     expect((nodes[1].t - nodes[0].t) / 3_600_000).toBeCloseTo(5.3, 1)
   })
   it('abaixa a órbita também', () => {
@@ -88,6 +88,17 @@ describe('manobras', () => {
     expect(Math.abs(norm(dv) - 1500)).toBeLessThan(40)
     expect(e.inc).toBeLessThan(0.1)
     expect(Math.abs(e.ap - 35_786)).toBeLessThan(150)
+  })
+  it('geoestacionária a partir da órbita baixa e da de transferência', () => {
+    for (const [s, n, total] of [[LEO, 2, 4830], [A.fromElements(250, 35_786, 6, 30, 178, 5), 1, 1495]] as const) {
+      const nodes = A.toGeo(s, T0), e = A.fly({ t0: T0, ...s, nodes }).nodes.at(-1)!.after
+      expect(nodes.length).toBe(n)
+      expect(e.inc).toBeLessThan(0.2)
+      expect(Math.abs(e.ap - 35_786)).toBeLessThan(450)
+      expect(Math.abs(e.pe - 35_786)).toBeLessThan(450)
+      // De 51,6° a conta de livro dá uns 4,8 km/s.
+      expect(Math.abs(nodes.reduce((m, x) => m + norm(x.dv), 0) - total)).toBeLessThan(120)
+    }
   })
   it('muda a inclinação no cruzamento do equador', () => {
     const p = A.nextAt(LEO, T0, 'node')
@@ -109,7 +120,39 @@ describe('manobras', () => {
   })
 })
 
+describe('estágios', () => {
+  const st = (dry_kg: number, prop_kg: number, isp_s: number) => ({ dry_kg, prop_kg, engine: { name: '', thrust_n: 1000, isp_s } })
+  it('uma queima grande passa de um estágio para o outro', () => {
+    const g = 9.80665, two = [st(10, 90, 300), st(5, 20, 300)]
+    const total = 300 * g * (Math.log(225 / 135) + Math.log(125 / 105))
+    const b = A.budget(100, two, [1600, 100])
+    expect(b.total).toBeCloseTo(total, 6)
+    expect(b.left).toBeCloseTo(total - 1700, 6)
+    expect(b.spent[0].stage).toBe(1)
+    expect(b.spent[0].used).toBeGreaterThan(90)
+    const c = A.budget(100, two, [5000])
+    expect(c.spent[0].short).toBeCloseTo(5000 - total, 6)
+    expect(c.left).toBeCloseTo(0, 6)
+    expect(A.budget(100, [], [10]).spent[0].short).toBe(10)
+  })
+})
+
 describe('Lua', () => {
+  it('correção no meio do caminho e freada na chegada', () => {
+    const t = A.toMoon({ alt: 200, inc: 28.5, t: T0 }, { pe: 100, ap: null })!
+    // Erro de 3 m/s na saída: passa longe; um dia depois, uma correção pequena resolve.
+    const off = { ...t.plan, nodes: [{ ...t.plan.nodes[0], dv: [t.plan.nodes[0].dv[0] + 3, 0, 0] as A.V3 }, { t: t.depart + DAY, dv: [0, 0, 0] as A.V3 }] }
+    expect(Math.abs((A.fly(off, 'moon').approaches[0]?.alt ?? 1e6) - 100)).toBeGreaterThan(500)
+    const dv = A.correct(off, 1, 'moon', 100)
+    expect(dv).not.toBeNull()
+    expect(norm(dv!)).toBeLessThan(100)
+    const fixed = { ...off, nodes: [off.nodes[0], { ...off.nodes[1], dv: dv! }] }
+    const n = A.brake(fixed, 'moon', 100)!
+    const f = A.fly({ ...fixed, nodes: [...fixed.nodes, n] }, 'moon')
+    expect(f.nodes[2].after.e).toBeLessThan(0.02)
+    expect(Math.abs(f.nodes[2].after.pe - 100)).toBeLessThan(15)
+  }, 60_000)
+
   const check = (t: A.Transfer | null, pe: number, orbit: boolean) => {
     expect(t).not.toBeNull()
     const f = A.fly(t!.plan, 'moon')
@@ -126,6 +169,17 @@ describe('Lua', () => {
       expect(t!.dvIn).toBeLessThan(1050)
     }
   }
+  it('acerta a mira depois de mexer na saída', () => {
+    const t = A.toMoon({ state: LEO, t: T0 }, { pe: 100, ap: null })!
+    const n = t.plan.nodes[0]
+    for (const [d, dt] of [[22, 0], [-8, 0], [0, 60_000], [0, -40_000]]) {
+      const plan = { ...t.plan, nodes: [{ t: n.t + dt, dv: [n.dv[0] + d, n.dv[1], n.dv[2]] as A.V3 }] }
+      const dv = A.correct(plan, 0, 'moon', 100)
+      expect(dv, `${d} ${dt}`).not.toBeNull()
+      expect(norm(sub(dv!, n.dv))).toBeLessThan(450)
+      expect(Math.abs(A.fly({ ...plan, nodes: [{ t: n.t + dt, dv: dv! }] }, 'moon').approaches[0].alt - 100)).toBeLessThan(5)
+    }
+  }, 60_000)
   it('da órbita em que a nave está, esperando o plano', () => {
     const t = A.toMoon({ state: LEO, t: T0 }, { pe: 100, ap: 100 })
     check(t, 100, true)

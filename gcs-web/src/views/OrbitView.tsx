@@ -1,32 +1,89 @@
 // Órbita: TLE, próximas passagens, apontamento, Doppler e os sistemas da nave.
 
-import { useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
+import { ManeuverDetails, ManeuverPanel } from '../components/Maneuvers'
+import { TimeBar } from '../components/TimeBar'
+import type { BodyId } from '../lib/astro'
 import { Confirm, Stat } from '../components/Fields'
+import { Icon } from '../components/Icons'
 import { Polar } from '../components/Polar'
 import { cardinal, clock, fmtDuration, opt, shortTime, yes } from '../lib/format'
 import { num, t as tr } from '../lib/i18n'
-import { STATE, stateName } from '../lib/labels'
+import { BODY_NAME, STATE, stateName } from '../lib/labels'
+import { mission } from '../lib/mission'
 import { station, useChannels } from '../lib/store'
 import type { Pass } from '../types'
 
+const Space3D = lazy(() => import('../components/Space3D'))
+
 const MODES: [number, string][] = [[20, 'Detumble'], [21, 'Safe'], [22, 'Nominal'], [23, 'Science'], [24, 'Downlink']]
 
+/** Segue o perfil e a nave mesmo com os painéis trocados. */
+function Sync() {
+  useChannels('telemetry', 'station', 'orbit')
+  useEffect(() => mission.sync())
+  return null
+}
+
 export function OrbitView() {
+  useChannels('ui', 'station')
+  const far = (station.station?.profile.space.mission ?? 'earth') !== 'earth'
+  const [tab, setTab] = useState<'plan' | 'track' | null>(null)
+  const [sel, setSel] = useState<number | null>(null)
+  const now = tab ?? (far ? 'plan' : 'track')
+  const space = station.settings.world === 'space'
+  return (
+    <>
+      <Sync />
+      {space && <Suspense fallback={<div className="space3" />}><Space3D /></Suspense>}
+      <WorldBar />
+      <aside className="lp orbit">
+        <div className="tabs" role="tablist">
+          <button role="tab" aria-selected={now === 'plan'} onClick={() => setTab('plan')}>{tr('Manobras')}</button>
+          <button role="tab" aria-selected={now === 'track'} onClick={() => setTab('track')}>{tr('Rastrear')}</button>
+        </div>
+        <div className="rp-b">{now === 'plan' ? <ManeuverPanel /> : <><Tracking sel={sel} /><Tle /></>}</div>
+      </aside>
+      <aside className="rp plan">{now === 'plan' ? <ManeuverDetails /> : <Passes sel={sel} setSel={setSel} />}</aside>
+      {space && <TimeBar />}
+    </>
+  )
+}
+
+const FOCUS: BodyId[] = ['earth', 'moon', 'mars', 'venus', 'sun']
+function WorldBar() {
+  useChannels('ui', 'mission')
+  const w = station.settings.world
+  return (
+    <div className="worldbar">
+      <div className="seg" role="group" aria-label={tr('Vista')}>
+        {([['space', tr('Espaço 3D')], ['globe', tr('Globo')], ['flat', tr('Mapa')]] as const).map(([k, l]) => <button key={k} aria-pressed={w === k} onClick={() => station.saveSettings({ world: k })}>{l}</button>)}
+      </div>
+      {w === 'space' && <div className="seg" role="group" aria-label={tr('Astro em foco')}>
+        {FOCUS.map((b) => <button key={b} aria-pressed={mission.focus === b} onClick={() => mission.setFocus(b)}>{BODY_NAME[b]}</button>)}
+        <button title={tr('Enquadrar a trajetória')} aria-label={tr('Enquadrar a trajetória')} onClick={() => mission.frame()}><Icon.fit /></button>
+      </div>}
+    </div>
+  )
+}
+
+function usePasses(sel: number | null) {
+  const o = station.orbit
+  const now = station.telem?.t ?? 0
+  const passes = o?.passes.filter((p) => p.los > now) ?? []
+  return { now, passes, pass: passes.find((p) => p.aos === sel) ?? passes[0] ?? null as Pass | null }
+}
+
+function Tracking({ sel }: { sel: number | null }) {
   useChannels('orbit', 'telemetry', 'station', 'conn')
   const o = station.orbit
-  const t = station.telem
-  const s = t?.sat
-  const [sel, setSel] = useState<number | null>(null)
-  const now = t?.t ?? 0
-  const passes = o?.passes.filter((p) => p.los > now) ?? []
-  const pass: Pass | null = passes.find((p) => p.aos === sel) ?? passes[0] ?? null
+  const s = station.telem?.sat
+  const { now, pass } = usePasses(sel)
   const up = !!s?.look && s.look.el > 0
   return (
     <>
-      <aside className="lp orbit">
-        <div className="rp-h static">{o?.name ?? tr('Órbita')}{o?.onboard && <span className="tag">{tr('GPS de bordo')}</span>}</div>
-        <div className="rp-b">
-          {!o?.name ? <div className="db"><p className="hint">{tr('Nenhuma nave acompanhada. Busque pelo nome ou pelo número do catálogo, ou cole um TLE.')}</p></div> : (
+      {o?.name && <div className="db first"><div className="kv"><span>{tr('Nave')}</span><b>{o.name}{o.onboard && <span className="tag">{tr('GPS de bordo')}</span>}{o.planned && <span className="tag">{tr('órbita do perfil')}</span>}</b></div></div>}
+      {!o?.name ? <div className="db"><p className="hint">{tr('Nenhuma nave acompanhada. Busque pelo nome ou pelo número do catálogo, ou cole um TLE.')}</p></div> : (
             <>
               <div className={`nextp ${up ? 'up' : ''}`}>
                 <span>{up ? tr('Passando agora, some em') : tr('Próxima passagem em')}</span>
@@ -43,13 +100,18 @@ export function OrbitView() {
               {!station.station?.site && <p className="warnbox pad">{tr('Defina o local da estação em Configurar para ver as passagens.')}</p>}
             </>
           )}
-          <Tle />
-        </div>
-      </aside>
-      <aside className="rp plan">
-        {t?.space && <Craft />}
-        <div className="rp-h static">{tr('Passagens em 48 h')}</div>
-        <div className="rp-b">
+    </>
+  )
+}
+
+function Passes({ sel, setSel }: { sel: number | null; setSel: (n: number) => void }) {
+  useChannels('orbit', 'telemetry')
+  const { passes, pass } = usePasses(sel)
+  return (
+    <>
+      {station.telem?.space && <Craft />}
+      <div className="rp-h static">{tr('Passagens em 48 h')}</div>
+      <div className="rp-b">
           {passes.map((p) => (
             <button key={p.aos} className={`prow ${p === pass ? 'sel' : ''}`} onClick={() => setSel(p.aos)}>
               <span><b>{shortTime(p.aos)}</b><small>{cardinal(p.az_aos)} → {cardinal(p.az_los)} · {fmtDuration((p.los - p.aos) / 1000)}{p.sunlit ? ` · ${tr('ao sol')}` : ''}</small></span>
@@ -57,8 +119,7 @@ export function OrbitView() {
             </button>
           ))}
           {!passes.length && <p className="hint pad">{tr('Nenhuma passagem no período.')}</p>}
-        </div>
-      </aside>
+      </div>
     </>
   )
 }
