@@ -149,7 +149,7 @@ impl Sim {
             Kind::Spacecraft => {
                 // Órbita que passa quase em cima da estação daqui a uns 5 min, para começar em visada.
                 let now = now_ms();
-                let o = orbit::orbit_over((site.lat, site.lon + 2.5), now + 240_000, now, 500.0, 97.4);
+                let o = orbit::parking_over(&p.space.parking, (site.lat, site.lon), now);
                 let (l1, l2) = orbit::tle_from_orbit(&o);
                 let sat = orbit::Sat::from_tle("Simulada", &l1, &l2).map_err(anyhow::Error::msg)?;
                 World::Space(Box::new(Craft { look: -90.0, soc: 78.0, rates: [3.2, -2.1, 4.0], wheels: [0.0; 3], err: 90.0, stored: 48_000.0, sent: 0.0, mode: State::Detumble, sat, orbit: o }))

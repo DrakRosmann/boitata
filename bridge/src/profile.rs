@@ -1,6 +1,6 @@
 //! Perfil do veículo: o que a estação precisa saber para planejar o voo e simular.
 
-use crate::motor::{generic_motors, Motor};
+use crate::motor::{generic_motors, space_engines, Engine, Motor};
 use crate::physics::{Balloon, Chute, Rocket, Stage};
 use serde::{Deserialize, Serialize};
 
@@ -21,11 +21,102 @@ pub struct Recovery {
     pub drogue_delay: f64,
 }
 
+/// Para onde a nave vai.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mission {
+    #[default]
+    Earth,
+    Geo,
+    Moon,
+    Mars,
+    Venus,
+}
+
+/// Órbita em que a nave começa, enquanto não há TLE nem os elementos que ela manda.
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Parking {
+    /// 0 = sem órbita planejada.
+    pub perigee_km: f64,
+    pub apogee_km: f64,
+    pub inc: f64,
+    pub raan: f64,
+    pub argp: f64,
+    /// Quando ela passa pelo perigeu; preenchida quando o perfil é escolhido.
+    pub epoch_ms: u64,
+}
+
+/// Altura do ponto mais baixo e do mais alto no destino, km. Sem o mais alto, só passa.
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Capture {
+    pub pe: f64,
+    pub ap: Option<f64>,
+}
+
+/// Estágio da nave, na ordem em que queimam.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpaceStage {
+    pub dry_kg: f64,
+    pub prop_kg: f64,
+    pub engine: Engine,
+}
+
+/// Queima planejada: instante (ms Unix) e m/s nos eixos progrado, normal e radial.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Burn {
+    pub t: f64,
+    pub dv: [f64; 3],
+}
+
+/// Plano de manobras a partir de um estado conhecido (TEME, km e km/s).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlightPlan {
+    pub t0: f64,
+    pub r: [f64; 3],
+    pub v: [f64; 3],
+    pub nodes: Vec<Burn>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Space {
     pub name: String,
     pub tle1: String,
     pub tle2: String,
+    pub mission: Mission,
+    pub parking: Parking,
+    pub capture: Capture,
+    /// Carga útil, o que sobra depois de todos os estágios, kg.
+    pub payload_kg: f64,
+    pub stages: Vec<SpaceStage>,
+    pub plan: Option<FlightPlan>,
+}
+
+impl Space {
+    fn check(&self) -> Result<(), String> {
+        let p = &self.parking;
+        let ok = |v: f64, a: f64, b: f64| v.is_finite() && v >= a && v <= b;
+        if p.perigee_km != 0.0 && !(ok(p.perigee_km, 120.0, 1e6) && ok(p.apogee_km, p.perigee_km, 1e6) && ok(p.inc, 0.0, 180.0) && ok(p.raan, -360.0, 360.0) && ok(p.argp, -360.0, 360.0)) {
+            return Err("órbita inicial: perigeu a partir de 120 km, apogeu acima dele e inclinação de 0 a 180°".into());
+        }
+        if !ok(self.capture.pe, 0.0, 1e6) || self.capture.ap.is_some_and(|a| !ok(a, 0.0, 1e6)) {
+            return Err("órbita no destino: altura inválida".into());
+        }
+        if self.stages.len() > 6 || !ok(self.payload_kg, 0.0, 1e6) || self.stages.iter().any(|s| !ok(s.dry_kg, 0.0, 1e6) || !ok(s.prop_kg, 0.0, 1e7) || !ok(s.engine.thrust_n, 0.0, 1e8) || !ok(s.engine.isp_s, 1.0, 20_000.0)) {
+            return Err("estágios da nave: massa, empuxo ou impulso específico inválido".into());
+        }
+        if let Some(p) = &self.plan {
+            let r = p.r.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let fine = p.nodes.len() <= 40 && p.t0.is_finite() && ok(r, 6000.0, 1e9) && p.v.iter().all(|v| ok(v.abs(), 0.0, 100.0)) && p.nodes.iter().all(|n| n.t.is_finite() && n.dv.iter().all(|d| ok(d.abs(), 0.0, 50_000.0)));
+            if !fine {
+                return Err("plano de manobras inválido".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -67,6 +158,14 @@ pub fn presets() -> Vec<(&'static str, Profile)> {
     let one = |m: &str, dry_kg, diameter_m, cd| vec![Stage { dry_kg, motor: motor(m), diameter_m, cd, delay_s: 0.0 }];
     let at = |main_alt, drogue_alt| Recovery { main_alt, drogue_alt, drogue_delay: 0.0 };
     let hpr = rocket("Alta potência (K)", one("Genérico K", 5.0, 0.102, 0.5), 1.0, 0.6, 2.1, at(250.0, 0.0));
+    let stage = |dry_kg, prop_kg, engine: &str| SpaceStage { dry_kg, prop_kg, engine: space_engines().into_iter().find(|e| e.name == engine).expect("motor de nave") };
+    let craft = |name: &str, freq_mhz, mission, (perigee_km, apogee_km, inc), (pe, ap), payload_kg, stages| Profile {
+        name: name.into(),
+        kind: Kind::Spacecraft,
+        freq_mhz,
+        space: Space { mission, parking: Parking { perigee_km, apogee_km, inc, raan: 0.0, argp: if apogee_km > perigee_km { 178.0 } else { 0.0 }, epoch_ms: 0 }, capture: Capture { pe, ap }, payload_kg, stages, ..Space::default() },
+        ..hpr.clone()
+    };
     vec![
         ("modelo", rocket("Foguete-modelo (F)", one("Genérico F", 0.55, 0.054, 0.6), 0.15, 0.2, 0.75, at(100.0, 0.0))),
         ("alta_potencia", hpr.clone()),
@@ -85,8 +184,39 @@ pub fn presets() -> Vec<(&'static str, Profile)> {
                 at(3000.0, 6000.0),
             ),
         ),
+        ("iniciante", rocket("Primeiro foguete (C)", one("Genérico C", 0.075, 0.025, 0.65), 0.0, 0.1, 0.35, at(60.0, 0.0))),
+        (
+            "dois_estagios",
+            rocket(
+                "Alta potência, dois estágios",
+                vec![
+                    Stage { dry_kg: 4.0, motor: motor("Genérico L"), diameter_m: 0.102, cd: 0.5, delay_s: 0.0 },
+                    Stage { dry_kg: 3.2, motor: motor("Genérico K"), diameter_m: 0.076, cd: 0.5, delay_s: 1.0 },
+                ],
+                0.8,
+                0.5,
+                1.9,
+                at(300.0, 0.0),
+            ),
+        ),
+        ("sondagem_leve", rocket("Sondagem leve, um estágio", one("Sondagem leve, um estágio", 110.0, 0.3, 0.45), 60.0, 1.2, 8.0, at(2000.0, 5000.0))),
         ("balao", Profile { name: "Sonda em balão (30 km)".into(), kind: Kind::Probe, ..hpr.clone() }),
-        ("nave", Profile { name: "CubeSat em órbita baixa".into(), kind: Kind::Spacecraft, freq_mhz: 437.5, ..hpr }),
+        ("nave", craft("CubeSat em órbita baixa", 437.5, Mission::Earth, (500.0, 500.0, 97.4), (0.0, None), 4.0, vec![stage(0.8, 0.4, "Gás frio 50 mN")])),
+        ("observacao", craft("Observação da Terra", 2250.0, Mission::Earth, (600.0, 600.0, 97.8), (0.0, None), 130.0, vec![stage(20.0, 25.0, "Hidrazina 22 N")])),
+        ("geo", craft("Satélite geoestacionário", 4200.0, Mission::Geo, (250.0, 35_786.0, 6.0), (0.0, None), 1800.0, vec![stage(200.0, 1600.0, "Bipropelente 450 N")])),
+        (
+            "lua",
+            craft("Sonda em órbita da Lua", 2250.0, Mission::Moon, (200.0, 200.0, 28.5), (100.0, Some(100.0)), 420.0, vec![stage(350.0, 2300.0, "Estágio a querosene 25 kN"), stage(90.0, 380.0, "Bipropelente 450 N")]),
+        ),
+        ("lua_passagem", craft("Passagem pela Lua", 2250.0, Mission::Moon, (200.0, 200.0, 28.5), (250.0, None), 110.0, vec![stage(60.0, 420.0, "Estágio sólido 65 kN"), stage(4.0, 6.0, "Monopropelente verde 1 N")])),
+        (
+            "marte",
+            craft("Sonda em órbita de Marte", 8420.0, Mission::Mars, (300.0, 300.0, 28.5), (400.0, Some(40_000.0)), 700.0, vec![stage(800.0, 4000.0, "Estágio a hidrogênio 100 kN"), stage(200.0, 750.0, "Bipropelente 450 N")]),
+        ),
+        (
+            "venus",
+            craft("Sonda em órbita de Vênus", 8420.0, Mission::Venus, (300.0, 300.0, 28.5), (500.0, Some(60_000.0)), 500.0, vec![stage(800.0, 4000.0, "Estágio a hidrogênio 100 kN"), stage(180.0, 620.0, "Bipropelente 450 N")]),
+        ),
     ]
 }
 
@@ -128,7 +258,7 @@ impl Profile {
                 pos(b.chute.diameter_m, "diâmetro do paraquedas")?;
                 pos(b.chute.cd, "Cd do paraquedas")
             }
-            Kind::Spacecraft => Ok(()),
+            Kind::Spacecraft => self.space.check(),
         }
     }
 }
@@ -145,6 +275,12 @@ mod tests {
             assert_eq!(serde_json::from_str::<Profile>(&j).unwrap(), p);
         }
         assert_eq!(Profile::default().name, "Alta potência (K)");
+        // Um arquivo da versão anterior, só com o TLE, ainda abre.
+        let old: Space = serde_json::from_str(r#"{"name":"ISS","tle1":"1","tle2":"2"}"#).unwrap();
+        assert!(old.mission == Mission::Earth && old.plan.is_none());
+        let mut p = presets().into_iter().find(|p| p.0 == "lua").unwrap().1;
+        p.space.plan = Some(FlightPlan { t0: 0.0, r: [7000.0, 0.0, 0.0], v: [0.0, 7.5, 0.0], nodes: vec![Burn { t: 1.0, dv: [f64::INFINITY, 0.0, 0.0] }] });
+        assert!(p.check().is_err());
         let mut p = Profile::default();
         p.rocket.stages[0].cd = f64::NAN;
         assert!(p.check().is_err());

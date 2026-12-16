@@ -91,8 +91,11 @@ impl Station {
             }
             s.rail = Rail { azimuth: x.azimuth.rem_euclid(360.0), ..x };
         }
-        if let Some(x) = p.profile {
+        if let Some(mut x) = p.profile {
             x.check()?;
+            if x.space.parking.perigee_km > 0.0 && x.space.parking.epoch_ms == 0 {
+                x.space.parking.epoch_ms = boitata_bridge::now_ms();
+            }
             s.profile = x;
         }
         if let Some(x) = p.launch {

@@ -422,8 +422,8 @@ mod tests {
 
     #[test]
     fn apogeus_dos_perfis() {
-        for (id, lo, hi) in [("modelo", 250.0, 900.0), ("alta_potencia", 1200.0, 2600.0), ("universitario", 2300.0, 4200.0), ("sondagem", 180_000.0, 320_000.0)] {
-            let r = plan(&preset(id), SITE, Rail { length_m: if id == "sondagem" { 12.0 } else { 5.0 }, ..RAIL }, &wind(3.0), 0).unwrap();
+        for (id, lo, hi) in [("modelo", 250.0, 900.0), ("alta_potencia", 1200.0, 2600.0), ("universitario", 2300.0, 4200.0), ("sondagem", 180_000.0, 320_000.0), ("iniciante", 80.0, 500.0), ("dois_estagios", 2500.0, 9000.0), ("sondagem_leve", 30_000.0, 120_000.0)] {
+            let r = plan(&preset(id), SITE, Rail { length_m: if id.starts_with("sondagem") { 12.0 } else { 5.0 }, ..RAIL }, &wind(3.0), 0).unwrap();
             println!("{id}: {:.0} m, Mach {:.2}, {:.1} g, rampa {:.1} m/s, T/W {:.1}, pouso a {:.1} m/s, {:.0} s, {:.0} m", r.apogee, r.max_mach, r.max_g, r.rail_speed, r.twr, r.touchdown_v, r.flight_s, r.landing_dist);
             assert!(r.apogee > lo && r.apogee < hi, "{id}: {}", r.apogee);
             assert!(r.touchdown_v < 9.0, "{id}: pouso a {}", r.touchdown_v);

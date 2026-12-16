@@ -1,6 +1,7 @@
 //! Órbita das naves: SGP4, passagens sobre a estação, Doppler e traço no solo.
 
 use crate::geo::enu_look;
+use crate::profile::Parking;
 use boitata_core::msg::Orbit;
 use serde::Serialize;
 
@@ -84,7 +85,7 @@ impl Sat {
     }
 
     /// Posição e velocidade no referencial TEME, km e km/s.
-    fn teme(&self, ms: f64) -> Option<([f64; 3], [f64; 3])> {
+    pub fn teme(&self, ms: f64) -> Option<([f64; 3], [f64; 3])> {
         let p = self.k.propagate(sgp4::MinutesSinceEpoch((ms - self.epoch_ms) / 60_000.0)).ok()?;
         Some((p.position, p.velocity))
     }
@@ -233,6 +234,28 @@ fn checksum(l: String) -> String {
     format!("{l}{}", s % 10)
 }
 
+/// Elementos da órbita planejada no perfil, com a nave no perigeu na época dela.
+pub fn parking_orbit(p: &Parking) -> Orbit {
+    let (rp, ra) = (6378.137 + p.perigee_km, 6378.137 + p.apogee_km);
+    let n = (398_600.4418 / ((rp + ra) / 2.0).powi(3)).sqrt();
+    let deg = |v: f64| v.rem_euclid(360.0) as f32;
+    Orbit { epoch_ms: p.epoch_ms, mean_motion: n * 86_400.0 / std::f64::consts::TAU, ecc: ((ra - rp) / (ra + rp)) as f32, inc: p.inc as f32, raan: deg(p.raan), argp: deg(p.argp), mean_anomaly: 0.0, bstar: 0.0 }
+}
+
+/// A mesma órbita, girada para a nave estar agora em visada: no apogeu, se ela for alongada.
+pub fn parking_over(p: &Parking, site: (f64, f64), now: u64) -> Orbit {
+    if p.perigee_km == 0.0 {
+        return orbit_over((site.0, site.1 + 2.5), now + 240_000, now, 500.0, 97.4);
+    }
+    if p.apogee_km - p.perigee_km < 100.0 {
+        // Daqui a uns 4 min ela passa quase em cima.
+        return orbit_over((site.0, site.1 + 2.5), now + 240_000, now, (p.apogee_km + p.perigee_km) / 2.0, p.inc.max(0.1));
+    }
+    // Apogeu perto do equador, na longitude da estação.
+    let raan = (site.1.to_radians() + gmst(now as f64)).to_degrees();
+    Orbit { mean_anomaly: 180.0, raan: raan.rem_euclid(360.0) as f32, argp: 180.0, epoch_ms: now, ..parking_orbit(p) }
+}
+
 /// Órbita circular que passa quase em cima de `site` no instante `at_ms`.
 pub fn orbit_over(site: (f64, f64), at_ms: u64, epoch_ms: u64, alt_km: f64, inc: f64) -> Orbit {
     let n = (398_600.4418 / (6378.137 + alt_km).powi(3)).sqrt(); // rad/s
@@ -302,6 +325,19 @@ mod tests {
         // Começar no meio da passagem dá a mesma passagem.
         let m = &s.passes(SITE, a.tca, 1.0, 0.0)[0];
         assert!((m.aos as i64 - a.aos as i64).abs() < 50);
+    }
+
+    #[test]
+    fn orbita_planejada() {
+        let p = Parking { perigee_km: 250.0, apogee_km: 35_786.0, inc: 6.0, raan: 40.0, argp: 178.0, epoch_ms: T };
+        let sat = |o: &Orbit| { let (a, b) = tle_from_orbit(o); Sat::from_tle("x", &a, &b).unwrap() };
+        let h = |s: &Sat, ms| s.subpoint(ms).unwrap().2;
+        let s = sat(&parking_orbit(&p));
+        assert!((h(&s, T) - 250.0).abs() < 30.0, "{}", h(&s, T));
+        let s = sat(&parking_over(&p, (SITE.0, SITE.1), T));
+        assert!((h(&s, T) - 35_786.0).abs() < 100.0 && s.look(SITE, T as f64).unwrap().el > 70.0);
+        let leo = Parking { perigee_km: 200.0, apogee_km: 200.0, inc: 28.5, ..p };
+        assert!(sat(&parking_over(&leo, (SITE.0, SITE.1), T)).look(SITE, T as f64 + 240_000.0).unwrap().el > 20.0);
     }
 
     #[test]

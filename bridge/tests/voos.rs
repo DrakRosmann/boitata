@@ -83,7 +83,7 @@ impl Voo {
 #[test]
 fn foguetes_de_um_estagio() {
     use EventCode::*;
-    for id in ["modelo", "alta_potencia", "universitario"] {
+    for id in ["iniciante", "modelo", "alta_potencia", "universitario", "sondagem_leve"] {
         let v = Voo::new(id, &[]).voar();
         assert_eq!(v.codigos(), [Boot, Armed, Liftoff, Burnout, Apogee, DrogueCmd, DrogueOk, MainCmd, MainOk, Landed], "{id}");
         let (_, h) = v.evento(Apogee).unwrap();
@@ -217,7 +217,7 @@ fn nave_para_o_giro_e_obedece_os_modos() {
 
 #[test]
 fn reinicio_em_voo_ainda_recupera() {
-    for id in ["modelo", "alta_potencia", "universitario", "sondagem", "balao"] {
+    for id in ["iniciante", "modelo", "alta_potencia", "universitario", "dois_estagios", "sondagem_leve", "sondagem", "balao"] {
         let v = Voo::new(id, &[Fail::Reset]).voar();
         let c = v.codigos();
         assert!(c.contains(&EventCode::Resumed), "{id}: {c:?}");

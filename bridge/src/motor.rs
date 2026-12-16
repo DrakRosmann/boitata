@@ -103,17 +103,58 @@ impl Motor {
 pub fn generic_motors() -> Vec<Motor> {
     [
         // nome, impulso (N·s), queima (s), propelente (kg), total (kg)
+        // Pólvora negra até E; composto (perclorato) daí em diante.
+        ("Genérico A", 2.4, 0.7, 0.0033, 0.016),
+        ("Genérico B", 4.6, 0.9, 0.0062, 0.019),
         ("Genérico C", 9.0, 1.7, 0.0108, 0.024),
+        ("Genérico D", 17.0, 1.7, 0.0215, 0.044),
+        ("Genérico E", 29.0, 2.4, 0.036, 0.065),
         ("Genérico F", 70.0, 2.0, 0.036, 0.085),
+        ("Genérico G", 130.0, 2.1, 0.066, 0.15),
         ("Genérico H", 220.0, 1.8, 0.115, 0.27),
+        ("Genérico I", 480.0, 2.2, 0.25, 0.52),
         ("Genérico J", 850.0, 2.6, 0.43, 0.88),
         ("Genérico K", 1900.0, 3.2, 0.95, 1.85),
+        ("Genérico L", 4200.0, 3.6, 2.1, 3.9),
         ("Genérico M", 8000.0, 4.2, 3.9, 7.0),
+        ("Genérico N", 16_000.0, 5.0, 7.8, 13.5),
+        ("Genérico O", 32_000.0, 6.0, 15.6, 27.0),
+        ("Queima longa K (a propelente lento)", 2100.0, 9.0, 1.1, 2.2),
+        ("Híbrido M (N₂O)", 9000.0, 9.0, 4.9, 12.5),
+        ("Sondagem leve, um estágio", 600_000.0, 18.0, 265.0, 360.0),
         ("Sondagem 1º estágio", 1_560_000.0, 13.0, 660.0, 900.0),
         ("Sondagem 2º estágio", 2_250_000.0, 26.0, 870.0, 1170.0),
     ]
     .into_iter()
     .map(|(n, i, b, p, t)| Motor::generic(n, i, b, p, t))
+    .collect()
+}
+
+/// Motor de nave: empuxo no vácuo e impulso específico.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Engine {
+    pub name: String,
+    pub thrust_n: f64,
+    pub isp_s: f64,
+}
+
+/// Motores de nave genéricos, com os valores típicos de cada tipo.
+pub fn space_engines() -> Vec<Engine> {
+    [
+        ("Gás frio 50 mN", 0.05, 60.0),
+        ("Monopropelente verde 1 N", 1.0, 225.0),
+        ("Hidrazina 22 N", 22.0, 230.0),
+        ("Bipropelente 450 N", 450.0, 320.0),
+        ("Bipropelente 4 kN", 4000.0, 318.0),
+        ("Estágio sólido 65 kN", 65_000.0, 287.0),
+        ("Estágio a querosene 25 kN", 25_000.0, 345.0),
+        ("Estágio a metano 60 kN", 60_000.0, 365.0),
+        ("Estágio a hidrogênio 100 kN", 100_000.0, 450.0),
+        ("Iônico 90 mN", 0.09, 3100.0),
+    ]
+    .into_iter()
+    .map(|(n, thrust_n, isp_s)| Engine { name: n.into(), thrust_n, isp_s })
     .collect()
 }
 
@@ -157,11 +198,16 @@ mod tests {
 
     #[test]
     fn genericos() {
-        for (m, letter) in generic_motors().iter().zip(["C", "F", "H", "J", "K", "M"]) {
+        for m in generic_motors() {
             m.check().unwrap();
-            assert_eq!(m.letter(), letter, "{}", m.name);
+            if let Some(letter) = m.name.strip_prefix("Genérico ") {
+                assert_eq!(m.letter(), letter, "{}", m.name);
+            }
+            // Impulso específico do propelente sólido ou híbrido: de 65 s (pólvora) a 270 s.
+            let isp = m.impulse() / (m.propellant_kg * crate::physics::G0);
+            assert!((65.0..270.0).contains(&isp), "{}: {isp:.0} s", m.name);
         }
-        let k = &generic_motors()[4];
+        let k = generic_motors().into_iter().find(|m| m.name == "Genérico K").unwrap();
         assert!((k.impulse() - 1900.0).abs() < 1e-6);
         assert!((k.mass(0.0) - 1.85).abs() < 1e-9 && (k.mass(99.0) - 0.9).abs() < 1e-9);
         assert!((k.impulse_to(1.0) + (100..320).map(|i| k.thrust(i as f64 / 100.0 + 0.005) * 0.01).sum::<f64>() - 1900.0).abs() < 2.0);

@@ -219,7 +219,7 @@ fn set_tle(s: &Arc<Shared>, (name, l1, l2): (String, String, String)) -> Result<
     boitata_bridge::orbit::Sat::from_tle(&name, &l1, &l2)?;
     {
         let mut st = s.station.lock().unwrap();
-        st.profile.space = boitata_bridge::profile::Space { name, tle1: l1, tle2: l2 };
+        st.profile.space = boitata_bridge::profile::Space { name, tle1: l1, tle2: l2, plan: None, ..st.profile.space.clone() };
     }
     s.save_station();
     s.emit_station();

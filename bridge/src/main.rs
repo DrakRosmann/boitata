@@ -11,7 +11,7 @@ mod rotator;
 mod state;
 mod station;
 
-use boitata_bridge::orbit::{Pass, Sat};
+use boitata_bridge::orbit::{self, Pass, Sat};
 use boitata_bridge::planner::{self, Plan};
 use boitata_bridge::profile::{presets, Kind};
 use boitata_bridge::onboard::{self, Download};
@@ -73,6 +73,8 @@ struct Args {
 pub struct Tracked {
     pub sat: Option<Sat>,
     pub onboard: bool,
+    /// Nem rádio nem TLE: a órbita inicial do perfil.
+    pub planned: bool,
     pub passes: Vec<Pass>,
     pub ground: Vec<(u64, f64, f64)>,
     pub computed: u64,
@@ -170,11 +172,14 @@ impl Shared {
             }
             None => (None, false),
         };
+        let parking = st.profile.space.parking;
+        let planned = sat.is_none() && st.profile.kind == Kind::Spacecraft && parking.perigee_km > 0.0;
+        let sat = if planned { let (a, b) = orbit::tle_from_orbit(&orbit::parking_orbit(&parking)); Sat::from_tle(&st.profile.name, &a, &b).ok() } else { sat };
         let (passes, ground) = match &sat {
             Some(s) => (st.site.map(|p| s.passes((p.lat, p.lon, p.elev), now, 48.0, 0.0)).unwrap_or_default(), s.ground_track(now, 100)),
             None => (vec![], vec![]),
         };
-        *self.tracked.lock().unwrap() = Tracked { sat, onboard: is_onboard, passes, ground, computed: now };
+        *self.tracked.lock().unwrap() = Tracked { sat, onboard: is_onboard, planned, passes, ground, computed: now };
         self.emit(self.orbit_view());
     }
 
@@ -183,7 +188,7 @@ impl Shared {
         let profile = self.station.lock().unwrap().profile.name.clone();
         let t = self.tracked.lock().unwrap();
         json!({
-            "type": "orbit", "name": t.sat.as_ref().map(|s| if s.name.trim().is_empty() { profile } else { s.name.clone() }), "tle": t.sat.as_ref().map(|s| s.tle.clone()), "onboard": t.onboard,
+            "type": "orbit", "name": t.sat.as_ref().map(|s| if s.name.trim().is_empty() { profile } else { s.name.clone() }), "tle": t.sat.as_ref().map(|s| s.tle.clone()), "onboard": t.onboard, "planned": t.planned,
             "passes": t.passes, "ground": t.ground,
         })
     }
@@ -197,10 +202,11 @@ impl Shared {
         let t = self.tracked.lock().unwrap();
         let Some(s) = &t.sat else { return Value::Null };
         let Some((lat, lon, alt)) = s.subpoint(now) else { return Value::Null };
+        let (r, v) = s.teme(now as f64).unwrap_or_default();
         let look = site.and_then(|p| s.look((p.lat, p.lon, p.elev), now as f64));
         let next = t.passes.iter().find(|p| p.los > now);
         json!({
-            "lat": lat, "lon": lon, "alt_km": alt, "speed": s.speed(now), "sunlit": s.sunlit(now),
+            "r": r, "v": v, "lat": lat, "lon": lon, "alt_km": alt, "speed": s.speed(now), "sunlit": s.sunlit(now),
             "look": look, "doppler": look.map(|l| l.doppler(freq)), "freq_mhz": freq, "next_aos": next.map(|p| p.aos), "next_los": next.map(|p| p.los),
         })
     }
@@ -633,7 +639,7 @@ async fn client(shared: Arc<Shared>, stream: tokio::net::TcpStream, url: String,
         let replay = shared.link.replay().map(|r| r.file.clone());
         let v = shared.vehicle.lock().unwrap();
         vec![
-            json!({"type": "hello", "bridge": "boitata-bridge", "version": env!("CARGO_PKG_VERSION"), "link": replay.clone().unwrap_or(url), "replay": replay.is_some(), "log_file": shared.link.log_file(), "presets": presets, "motors": motor::generic_motors()}),
+            json!({"type": "hello", "bridge": "boitata-bridge", "version": env!("CARGO_PKG_VERSION"), "link": replay.clone().unwrap_or(url), "replay": replay.is_some(), "log_file": shared.link.log_file(), "presets": presets, "motors": motor::generic_motors(), "engines": motor::space_engines()}),
             json!({"type": "track_reset"}),
             json!({"type": "track", "points": v.track}),
             json!({"type": "events", "events": v.events}),
