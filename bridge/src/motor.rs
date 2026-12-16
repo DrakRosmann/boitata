@@ -137,6 +137,8 @@ pub struct Engine {
     pub name: String,
     pub thrust_n: f64,
     pub isp_s: f64,
+    /// Queima até o fim e não reacende: solta-se depois da queima.
+    pub solid: bool,
 }
 
 /// Motores de nave genéricos, com os valores típicos de cada tipo.
@@ -154,7 +156,7 @@ pub fn space_engines() -> Vec<Engine> {
         ("Iônico 90 mN", 0.09, 3100.0),
     ]
     .into_iter()
-    .map(|(n, thrust_n, isp_s)| Engine { name: n.into(), thrust_n, isp_s })
+    .map(|(n, thrust_n, isp_s)| Engine { name: n.into(), thrust_n, isp_s, solid: n.contains("sólido") })
     .collect()
 }
 

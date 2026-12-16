@@ -6,7 +6,7 @@ use boitata_core::msg::Orbit;
 use serde::Serialize;
 
 const C_KM_S: f64 = 299_792.458;
-const OMEGA: f64 = 7.292_115_146_7e-5;
+pub const OMEGA: f64 = 7.292_115_146_7e-5;
 
 pub struct Sat {
     pub name: String,
@@ -62,7 +62,7 @@ pub fn sun(ms: f64) -> [f64; 3] {
 }
 
 /// ECEF (km) → latitude, longitude geodésicas e altitude (km).
-fn geodetic(r: [f64; 3]) -> (f64, f64, f64) {
+pub fn geodetic(r: [f64; 3]) -> (f64, f64, f64) {
     let (a, f) = (6378.137, 1.0 / 298.257_223_563);
     let e2 = f * (2.0 - f);
     let p = r[0].hypot(r[1]);
