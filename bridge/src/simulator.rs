@@ -492,7 +492,7 @@ impl Sim {
                 Status::Done => "done",
                 Status::Failed => "failed",
             };
-            Some(MissionState { status: status.into(), autopilot: m.auto, network: c.network, contact: self.contact(), burning: m.burning(), window: m.window, next: m.next(), dv: m.craft.dv(), rev: m.rev, plan })
+            Some(MissionState { status: status.into(), autopilot: m.auto, network: c.network, contact: self.contact(), burning: m.burning(), window: m.window, from: m.from, next: m.next(), dv: m.craft.dv(), rev: m.rev, plan })
         } else {
             None
         };

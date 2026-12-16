@@ -4,7 +4,8 @@
 //!
 //! Unidades: km, km/s e ms Unix. Referencial equatorial da data, centrado na Terra (TEME).
 
-use crate::physics::{add, cross, dot, norm, scale, sub, V3};
+use crate::physics::{add, cross, scale, V3};
+pub use crate::physics::{dot, norm, sub};
 use std::f64::consts::{PI, TAU};
 
 pub const DAY: f64 = 86_400_000.0;

@@ -11,11 +11,13 @@ mod rotator;
 mod state;
 mod station;
 
+use boitata_bridge::astro;
 use boitata_bridge::orbit::{self, Pass, Sat};
 use boitata_bridge::planner::{self, Plan};
 use boitata_bridge::profile::{presets, Kind};
 use boitata_bridge::onboard::{self, Download};
-use boitata_bridge::{file_stamp, geo, motor, now_ms};
+use boitata_bridge::simctl::{Joiner, SimState, TM_SIM};
+use boitata_bridge::{ascent, file_stamp, geo, mission, motor, now_ms, scenario};
 use boitata_core::frame::Item;
 use boitata_core::log;
 use boitata_core::msg::{flag, AckResult, LogInfo, State};
@@ -24,9 +26,9 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
@@ -80,6 +82,12 @@ pub struct Tracked {
     pub computed: u64,
 }
 
+/// O simulador do outro lado, quando é um.
+pub struct Sim {
+    pub state: SimState,
+    at: Instant,
+}
+
 /// Memória de gravação do veículo: o que ele diz ter e o que está sendo baixado.
 #[derive(Default)]
 pub struct Onboard {
@@ -99,6 +107,12 @@ pub struct Shared {
     pub tracked: Mutex<Tracked>,
     pub onboard: Mutex<Onboard>,
     pub aim: rotator::Aim,
+    pub sim: Mutex<Option<Sim>>,
+    /// Configuração de verdade, guardada enquanto um cenário de treino ocupa o lugar dela.
+    real: Mutex<Option<station::Station>>,
+    /// Subida prevista do lançador.
+    climb: Mutex<Value>,
+    retracking: AtomicBool,
     pub tx: broadcast::Sender<Arc<String>>,
     pub clients: AtomicUsize,
     station_file: PathBuf,
@@ -116,8 +130,18 @@ impl Shared {
         let v = self.station.lock().unwrap().view();
         self.emit(v);
     }
+    /// Hora da estação, ms Unix: a do mundo simulado durante um treino.
+    pub fn now(&self) -> u64 {
+        match &*self.sim.lock().unwrap() {
+            Some(s) => (s.state.epoch + s.at.elapsed().as_secs_f64().min(1.0) * 1000.0 * s.state.rate) as u64,
+            None => now_ms(),
+        }
+    }
     pub fn save_station(&self) {
-        // Na reprodução a configuração é a do dia do voo, não a que se quer guardar.
+        // A configuração de um cenário de treino não ocupa o lugar da de verdade.
+        if self.real.lock().unwrap().is_some() {
+            return;
+        }
         station::save(&self.station_file, &*self.station.lock().unwrap());
     }
     pub fn flights_view(&self) -> Value {
@@ -136,13 +160,32 @@ impl Shared {
         json!({"type": "plan", "plan": self.plan.lock().unwrap().as_deref()})
     }
 
+    fn sim_view(&self) -> Value {
+        json!({"type": "sim", "sim": self.sim.lock().unwrap().as_ref().map(|s| &s.state)})
+    }
+
+    /// Configuração trocada por inteiro: avisa as telas e refaz as contas.
+    fn replan_and_track(self: &Arc<Self>) {
+        self.emit_station();
+        self.replan(150);
+        let s = self.clone();
+        std::thread::spawn(move || s.retrack());
+    }
+
     /// Recalcula o voo previsto em segundo plano.
     pub fn replan(self: &Arc<Self>, runs: usize) {
         let seq = self.plan_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let s = self.clone();
         std::thread::spawn(move || {
             let st = s.station.lock().unwrap().clone();
-            let Some(site) = st.site.filter(|_| st.profile.kind != Kind::Spacecraft) else {
+            let craft = st.profile.kind == Kind::Spacecraft;
+            *s.climb.lock().unwrap() = if craft { s.predict_climb(&st) } else { json!({"type": "ascent"}) };
+            if s.plan_seq.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let v = s.climb.lock().unwrap().clone();
+            s.emit(v);
+            let Some(site) = st.site.filter(|_| !craft) else {
                 *s.plan.lock().unwrap() = None;
                 s.emit(s.plan_view());
                 return;
@@ -159,9 +202,23 @@ impl Shared {
         });
     }
 
+    /// Desde quando procurar a hora de lançar: a mesma que o simulador usou, ou agora.
+    fn launch_from(&self) -> f64 {
+        let sim = self.sim.lock().unwrap().as_ref().and_then(|s| s.state.mission.as_ref().map(|m| m.from));
+        sim.unwrap_or(now_ms() as f64)
+    }
+
+    fn predict_climb(&self, st: &station::Station) -> Value {
+        let (Some(site), Some(l)) = (st.site, &st.profile.space.launcher) else { return json!({"type": "ascent"}) };
+        let sp = &st.profile.space;
+        let (window, target, _) = mission::schedule(sp, site, self.launch_from());
+        let payload = mission::Craft::new(sp).mass();
+        json!({"type": "ascent", "window": window, "payload": payload, "climb": ascent::plan(l, payload, site, target, window)})
+    }
+
     /// Refaz a órbita acompanhada (TLE novo, elementos novos ou de tempos em tempos).
     pub fn retrack(&self) {
-        let now = now_ms();
+        let now = self.now();
         let st = self.station.lock().unwrap().clone();
         let onboard = self.vehicle.lock().unwrap().onboard_sat();
         let (sat, is_onboard) = match onboard {
@@ -172,7 +229,12 @@ impl Shared {
             }
             None => (None, false),
         };
-        let parking = st.profile.space.parking;
+        let mut parking = st.profile.space.parking;
+        // Com lançador, o plano da órbita é o da hora de lançar.
+        if let Some(site) = st.site.filter(|_| sat.is_none() && st.profile.kind == Kind::Spacecraft && st.profile.space.launcher.is_some()) {
+            let n = mission::schedule(&st.profile.space, site, self.launch_from()).1.n;
+            (parking.raan, parking.inc, parking.epoch_ms) = (n[0].atan2(-n[1]).to_degrees(), n[2].clamp(-1.0, 1.0).acos().to_degrees(), now);
+        }
         let planned = sat.is_none() && st.profile.kind == Kind::Spacecraft && parking.perigee_km > 0.0;
         let sat = if planned { let (a, b) = orbit::tle_from_orbit(&orbit::parking_orbit(&parking)); Sat::from_tle(&st.profile.name, &a, &b).ok() } else { sat };
         let (passes, ground) = match &sat {
@@ -183,12 +245,26 @@ impl Shared {
         self.emit(self.orbit_view());
     }
 
+    /// A trajetória calculada já não é a da nave (queimou), ou está acabando.
+    fn off_track(&self) -> bool {
+        let (j, space) = {
+            let v = self.vehicle.lock().unwrap();
+            (v.trajectory, v.in_space())
+        };
+        let Some(j) = j.filter(|_| space) else { return false };
+        let t = self.tracked.lock().unwrap();
+        let ms = j.epoch_ms as f64;
+        let Some(sat) = t.sat.as_ref().filter(|_| t.onboard) else { return true };
+        let off = sat.teme(ms).map_or(f64::MAX, |(r, _)| astro::norm(astro::sub(r, [j.x, j.y, j.z])));
+        off > 1.0 + 1e-4 * astro::norm([j.x, j.y, j.z]) || sat.until().is_some_and(|u| u < ms + 50.0 * 3.6e6)
+    }
+
     fn orbit_view(&self) -> Value {
         // Pelos elementos de bordo não vem nome: vale o do perfil.
         let profile = self.station.lock().unwrap().profile.name.clone();
         let t = self.tracked.lock().unwrap();
         json!({
-            "type": "orbit", "name": t.sat.as_ref().map(|s| if s.name.trim().is_empty() { profile } else { s.name.clone() }), "tle": t.sat.as_ref().map(|s| s.tle.clone()), "onboard": t.onboard, "planned": t.planned,
+            "type": "orbit", "name": t.sat.as_ref().map(|s| if s.name.trim().is_empty() { profile } else { s.name.clone() }), "tle": t.sat.as_ref().and_then(|s| s.tle.clone()), "onboard": t.onboard, "planned": t.planned,
             "passes": t.passes, "ground": t.ground,
         })
     }
@@ -201,12 +277,23 @@ impl Shared {
         };
         let t = self.tracked.lock().unwrap();
         let Some(s) = &t.sat else { return Value::Null };
-        let Some((lat, lon, alt)) = s.subpoint(now) else { return Value::Null };
-        let (r, v) = s.teme(now as f64).unwrap_or_default();
-        let look = site.and_then(|p| s.look((p.lat, p.lon, p.elev), now as f64));
+        // Logo depois de uma queima, o último estado recebido vale mais que a trajetória antiga.
+        let last = if t.onboard { self.vehicle.lock().unwrap().trajectory } else { None };
+        let fresh = last.filter(|j| now.abs_diff(j.epoch_ms) < 120_000).map(|j| {
+            let p = astro::advance(&astro::State { r: [j.x, j.y, j.z], v: [j.vx, j.vy, j.vz] }, j.epoch_ms as f64, now as f64);
+            (p.r, p.v)
+        });
+        let Some((r, v)) = fresh.or_else(|| s.teme(now as f64)).or_else(|| last.map(|j| ([j.x, j.y, j.z], [j.vx, j.vy, j.vz]))) else { return Value::Null };
+        let ms = now as f64;
+        let (lat, lon, alt) = orbit::geodetic(orbit::ecef(r, v, ms).0);
+        let look = site.map(|p| orbit::look_from((p.lat, p.lon, p.elev), r, v, ms));
+        let body = astro::dominant(r, ms);
+        let rel = astro::relative(&astro::State { r, v }, body, ms);
+        let height = if body == astro::Body::Earth { alt } else { astro::norm(rel.r) - body.radius() };
         let next = t.passes.iter().find(|p| p.los > now);
         json!({
-            "r": r, "v": v, "lat": lat, "lon": lon, "alt_km": alt, "speed": s.speed(now), "sunlit": s.sunlit(now),
+            "r": r, "v": v, "lat": lat, "lon": lon, "alt_km": alt, "speed": astro::norm(v), "sunlit": orbit::sunlit(r, ms),
+            "body": body.name(), "height": height, "rel_speed": astro::norm(rel.v),
             "look": look, "doppler": look.map(|l| l.doppler(freq)), "freq_mhz": freq, "next_aos": next.map(|p| p.aos), "next_los": next.map(|p| p.los),
         })
     }
@@ -220,11 +307,13 @@ impl Shared {
         let pad = v.pad.filter(|_| v.pad_connected());
         let pf = |b: u16| pad.is_some_and(|p| p.flags & b != 0);
         let rocket = v.kind() == Some("rocket");
+        let launched = v.in_flight() || v.state() == Some(State::Landed) || (v.kind() == Some("launcher") && v.in_space());
         use boitata_core::msg::deploy::*;
         // Vento: o anemômetro da rampa ou, sem ele, a previsão de até 3 h atrás.
         let forecast = st.wind.first().filter(|l| l.alt <= 20.0 && st.wind_time > 0 && now_ms().abs_diff(st.wind_time) < 3 * 3_600_000).map(|l| l.speed);
         launch::Cond {
             rocket,
+            pad: rocket || v.kind() == Some("launcher"),
             connected: v.connected(),
             sensors: v.tracker || (v.has(flag::BARO) && v.has(flag::IMU)),
             gps_sats: Some(if nav.fix >= 3 { nav.sats } else { 0 }),
@@ -233,7 +322,7 @@ impl Shared {
             ready: status.deploy & DROGUE_READY != 0 && status.deploy & MAIN_READY != 0,
             tilt: nav.tilt as f64,
             armed: v.tracker || v.state() == Some(State::Armed) || v.in_flight(),
-            lifted: v.in_flight() || v.state() == Some(State::Landed),
+            lifted: launched,
             pad_link: pad.is_some(),
             pad_key: pf(flag::PAD_KEY),
             pad_cont: pf(flag::PAD_CONT),
@@ -386,18 +475,33 @@ impl Shared {
         }
     }
 
+    /// O voo já no diário que é o de agora (uma nave continua depois de entrar em órbita).
+    fn same_flight(&self) -> Option<u32> {
+        let liftoff = self.vehicle.lock().unwrap().liftoff_ms?;
+        let name = self.station.lock().unwrap().profile.name.clone();
+        self.flights.lock().unwrap().last().filter(|f| f.liftoff_ms == liftoff && f.vehicle == name && f.log_file == self.link.log_file()).map(|f| f.n)
+    }
+
     fn close_flight(&self, outcome: &str) {
         if self.link.replay().is_some() {
             return;
+        }
+        if let Some(n) = self.same_flight() {
+            let time = self.vehicle.lock().unwrap().flight_time();
+            if let Some(f) = self.flights.lock().unwrap().iter_mut().find(|f| f.n == n).filter(|f| f.outcome != outcome && f.outcome != "landed") {
+                f.outcome = outcome.into();
+                f.duration_s = time.unwrap_or(f.duration_s);
+            }
+            return self.save_flights();
         }
         let f = {
             let v = self.vehicle.lock().unwrap();
             let st = self.station.lock().unwrap();
             let (Some(_), Some(s)) = (v.liftoff_ms, v.status) else { return };
-            let end = v.last_fix.map(|f| (f.0, f.1));
+            let end = v.last_fix.map(|f| (f.0, f.1)).filter(|_| outcome != "orbit");
             station::Flight {
                 n: 0,
-                at: now_ms().saturating_sub((v.flight_time().unwrap_or(0.0) * 1000.0) as u64),
+                at: self.now().saturating_sub((v.flight_time().unwrap_or(0.0) * 1000.0) as u64),
                 vehicle: st.profile.name.clone(),
                 kind: v.kind().unwrap_or("").into(),
                 max_alt: s.max_alt,
@@ -424,10 +528,47 @@ impl Shared {
     }
 }
 
+/// Notícias do simulador: relógio, recomeço, cenário novo e o plano do piloto automático.
+fn on_sim(s: &Arc<Shared>, new: SimState) {
+    let old = s.sim.lock().unwrap().replace(Sim { state: new.clone(), at: Instant::now() }).map(|x| x.state);
+    let fresh = old.as_ref().is_none_or(|o| o.run != new.run);
+    if fresh {
+        if old.is_some() {
+            *s.vehicle.lock().unwrap() = Default::default();
+            *s.onboard.lock().unwrap() = Default::default();
+            *s.launch.lock().unwrap() = Default::default();
+            s.emit(json!({"type": "track_reset"}));
+            s.emit(json!({"type": "events", "events": []}));
+            s.emit(s.onboard_view());
+        }
+        if let Some(sc) = new.scenario.as_deref().and_then(scenario::find) {
+            let mut st = s.station.lock().unwrap();
+            s.real.lock().unwrap().get_or_insert_with(|| st.clone());
+            st.train(&sc);
+        }
+        s.replan_and_track();
+    }
+    let Some(m) = &new.mission else { return };
+    let was = old.as_ref().and_then(|o| o.mission.as_ref()).filter(|_| !fresh);
+    if was.is_none_or(|w| w.rev != m.rev) {
+        {
+            let mut st = s.station.lock().unwrap();
+            if st.profile.kind == Kind::Spacecraft {
+                st.profile.space.plan = m.plan.clone();
+            }
+        }
+        s.emit_station();
+    }
+    if was.is_some_and(|w| w.status != "failed") && m.status == "failed" {
+        s.close_flight("lost");
+    }
+}
+
 fn receive_loop(shared: Arc<Shared>) {
     let s = shared.clone();
+    let mut joiner = Joiner::default();
     shared.link.run(move |input| {
-        let now = now_ms();
+        let now = s.now();
         let item = match input {
             link::Input::Reset => {
                 *s.vehicle.lock().unwrap() = Default::default();
@@ -442,6 +583,13 @@ fn receive_loop(shared: Arc<Shared>) {
                 if let Ok(t) = std::str::from_utf8(&n) {
                     let site = s.station.lock().unwrap().site;
                     s.vehicle.lock().unwrap().on_nmea(t, site, now);
+                }
+            }
+            Item::Packet(p) if !p.tc && p.apid == TM_SIM => {
+                if s.link.trusts_sim()
+                    && let Some(x) = joiner.push(&p)
+                {
+                    on_sim(&s, x);
                 }
             }
             Item::Packet(p) => {
@@ -506,6 +654,7 @@ fn on_news(s: &Arc<Shared>, n: state::News) {
             }
         }
         LogData(b) => s.on_log_data(&b),
+        Outcome(o) => s.close_flight(o),
         // O cálculo das passagens leva uns instantes: fora da linha do rádio.
         Orbit => {
             let s = s.clone();
@@ -522,7 +671,28 @@ async fn periodic(shared: Arc<Shared>) {
     loop {
         every.tick().await;
         tick += 1;
-        let now = now_ms();
+        let wall = now_ms();
+        // O simulador foi embora: a hora volta a ser a de verdade, e a configuração também.
+        let silent = shared.sim.lock().unwrap().as_ref().map_or(0.0, |s| s.at.elapsed().as_secs_f64());
+        let paused = shared.link.replay().is_some_and(|r| r.paused());
+        if silent > 5.0 && !paused {
+            *shared.sim.lock().unwrap() = None;
+            let real = shared.real.lock().unwrap().take();
+            if let Some(st) = real {
+                *shared.station.lock().unwrap() = st;
+                shared.replan_and_track();
+            }
+        }
+        if tick.is_multiple_of(2) {
+            let v = shared.sim_view();
+            if silent > 0.0 || !v["sim"].is_null() || tick.is_multiple_of(10) {
+                shared.emit(v);
+            }
+        }
+        if shared.sim.lock().unwrap().as_ref().is_some_and(|s| s.state.paused) {
+            shared.vehicle.lock().unwrap().hold();
+        }
+        let now = shared.now();
         for c in shared.link.tick() {
             if c != boitata_core::msg::Cmd::Ping {
                 shared.emit(json!({"type": "ack", "cmd": c.name(), "result": "Timeout", "reason": "None"}));
@@ -537,7 +707,7 @@ async fn periodic(shared: Arc<Shared>) {
             }
         } else {
             shared.with_launch(|l, cfg, c, now| ((), l.tick(cfg, c, now)));
-            if tick.is_multiple_of(10) && shared.launch.lock().unwrap().wants_ping(now) {
+            if tick.is_multiple_of(10) && shared.launch.lock().unwrap().wants_ping(wall) {
                 shared.link.ping_pad();
             }
         }
@@ -559,9 +729,13 @@ async fn periodic(shared: Arc<Shared>) {
                 shared.close_flight("lost");
             }
         }
-        if tick.is_multiple_of(6000) || (tick.is_multiple_of(50) && shared.tracked.lock().unwrap().passes.first().is_some_and(|p| p.los + 5000 < now)) {
+        let stale = tick.is_multiple_of(6000) || (tick.is_multiple_of(50) && shared.tracked.lock().unwrap().passes.first().is_some_and(|p| p.los + 5000 < now)) || (tick.is_multiple_of(10) && shared.off_track());
+        if stale && !shared.retracking.swap(true, Ordering::SeqCst) {
             let s = shared.clone();
-            std::thread::spawn(move || s.retrack());
+            std::thread::spawn(move || {
+                s.retrack();
+                s.retracking.store(false, Ordering::SeqCst);
+            });
         }
 
         let (mut v, new_track) = {
@@ -636,17 +810,18 @@ async fn client(shared: Arc<Shared>, stream: tokio::net::TcpStream, url: String,
     let mut rx = shared.tx.subscribe();
     let first = {
         let presets: Vec<Value> = presets().into_iter().map(|(id, p)| json!({"id": id, "profile": p})).collect();
+        let scenarios: Vec<Value> = scenario::scenarios().iter().map(|s| json!({"id": s.id, "group": s.group, "preset": s.preset, "place": s.place})).collect();
         let replay = shared.link.replay().map(|r| r.file.clone());
         let v = shared.vehicle.lock().unwrap();
         vec![
-            json!({"type": "hello", "bridge": "boitata-bridge", "version": env!("CARGO_PKG_VERSION"), "link": replay.clone().unwrap_or(url), "replay": replay.is_some(), "log_file": shared.link.log_file(), "presets": presets, "motors": motor::generic_motors(), "engines": motor::space_engines()}),
+            json!({"type": "hello", "bridge": "boitata-bridge", "version": env!("CARGO_PKG_VERSION"), "link": replay.clone().unwrap_or(url), "replay": replay.is_some(), "log_file": shared.link.log_file(), "presets": presets, "motors": motor::generic_motors(), "engines": motor::space_engines(), "launchers": ascent::launchers(), "scenarios": scenarios}),
             json!({"type": "track_reset"}),
             json!({"type": "track", "points": v.track}),
             json!({"type": "events", "events": v.events}),
         ]
     };
     let station = shared.station.lock().unwrap().view();
-    let rest = [station, shared.params_view(), shared.flights_view(), shared.onboard_view(), shared.plan_view(), shared.orbit_view(), shared.launch_view()];
+    let rest = [station, shared.params_view(), shared.flights_view(), shared.onboard_view(), shared.plan_view(), shared.orbit_view(), shared.launch_view(), shared.climb.lock().unwrap().clone(), shared.sim_view()];
     for m in first.into_iter().chain(rest) {
         sink.send(WsMsg::text(m.to_string())).await?;
     }
@@ -742,6 +917,10 @@ async fn main() -> anyhow::Result<()> {
         tracked: Mutex::default(),
         onboard: Mutex::default(),
         aim: rotator::Aim::default(),
+        sim: Mutex::new(None),
+        real: Mutex::new(None),
+        climb: Mutex::new(json!({"type": "ascent"})),
+        retracking: AtomicBool::new(false),
         tx: broadcast::channel(1024).0,
         clients: AtomicUsize::new(0),
         station_file: args.station_file.clone(),

@@ -215,6 +215,8 @@ struct Brain {
     goal: Goal,
     parking: profile::Parking,
     capture: profile::Capture,
+    /// Janela escolhida para o lançamento (planetas).
+    window: Option<astro::Window>,
     /// Chegada prevista, depois da queima de saída.
     arrive: Option<f64>,
     /// Correções de rota já feitas, e até quando deixar a rota quieta.
@@ -227,7 +229,7 @@ struct Brain {
 
 impl Brain {
     fn new(s: &Space) -> Brain {
-        Brain { goal: s.mission, parking: s.parking, capture: s.capture, arrive: None, fixes: 0, quiet: 0.0, trims: 0, passed: false }
+        Brain { goal: s.mission, parking: s.parking, capture: s.capture, window: None, arrive: None, fixes: 0, quiet: 0.0, trims: 0, passed: false }
     }
 
     fn burn(&self, s: &State, now: f64, t: f64, dv: V3, craft: &Craft) -> Decision {
@@ -269,9 +271,10 @@ impl Brain {
                 astro::to_moon(&s0, from, *days, pe, ap)
             } else {
                 // O plano da órbita já foi escolhido para a janela: falta a volta certa.
-                astro::best_window(body, now - 3.0 * DAY, self.parking.perigee_km, pe, ap).and_then(|w| {
-                    if w.depart > now + 2.0 * DAY { None } else { astro::to_planet(body, &s0, from, &w) }
-                })
+                if self.window.is_none_or(|w| w.depart < now - 10.0 * DAY) {
+                    self.window = astro::best_window(body, now, self.parking.perigee_km, pe, ap);
+                }
+                self.window.filter(|w| w.depart < now + 2.0 * DAY).and_then(|w| astro::to_planet(body, &s0, from, &w))
             };
             let Some(trip) = trip.filter(|t| norm(t.dv) < budget) else { continue };
             let path = propagate(&s0, from, trip.depart + 2.0 * HOUR, None, |_| false);
@@ -294,7 +297,10 @@ impl Brain {
             return Decision { nodes, order: Some(Order { start: trip.depart - secs * 500.0, steer: Steer::Fixed(real), dv: norm(real) * 1000.0 }), ..Default::default() };
         }
         // Planeta fora da janela: espera. Lua sem propelente: não vai.
-        if body == Body::Moon { Decision::done(false) } else { Decision::wait(now + DAY) }
+        match self.window {
+            Some(w) if body != Body::Moon && w.depart > now + DAY => Decision::wait((w.depart - 0.5 * DAY).max(now + HOUR)),
+            _ => Decision::done(false),
+        }
     }
 
     /// Horas em que se confere a rota, entre a partida e a chegada.
@@ -468,47 +474,55 @@ pub struct Mission {
     pub sync: bool,
     /// Hora em que a rampa solta o lançador, para o plano da órbita passar pelo destino.
     pub window: f64,
+    /// A partir de quando a hora de lançar foi procurada.
+    pub from: f64,
 }
 
 /// Plano da órbita e hora de lançar, a partir de `from`.
-pub fn schedule(space: &Space, site: Site, from: f64) -> (f64, Target) {
+pub fn schedule(space: &Space, site: Site, from: f64) -> (f64, Target, Option<astro::Window>) {
     let p = &space.parking;
     // Uma órbita só passa por onde o destino está se inclinar pelo menos até a latitude dele.
     let reach = |inc: f64, d: V3| inc.max(unit(d)[2].asin().abs().to_degrees() + 1.0);
     let mut inc = p.inc;
+    let mut planet = None;
     let t = match space.mission.body() {
         Some(Body::Moon) => {
             let d = |ms: f64| astro::moon(ms + 4.1 * DAY);
             inc = reach(inc, d(from));
             ascent::window(site, inc, from, &d)
         }
-        Some(b) => astro::best_window(b, from, p.perigee_km, space.capture.pe, space.capture.ap).map_or(from, |w| {
-            inc = reach(inc, w.out);
-            ascent::window(site, inc, (w.depart - 0.5 * DAY).max(from), &|_| w.out)
-        }),
+        Some(b) => {
+            planet = astro::best_window(b, from, p.perigee_km, space.capture.pe, space.capture.ap);
+            planet.map_or(from, |w| {
+                inc = reach(inc, w.out);
+                ascent::window(site, inc, (w.depart - 0.5 * DAY).max(from), &|_| w.out)
+            })
+        }
         None => from,
     };
-    (t, Target { n: ascent::plane_from(site, inc, t), pe: p.perigee_km, ap: p.apogee_km })
+    (t, Target { n: ascent::plane_from(site, inc, t), pe: p.perigee_km, ap: p.apogee_km }, planet)
 }
 
 impl Mission {
     /// Na rampa, com o lançador por baixo. `from`: antes disto não lança.
     pub fn launch(space: &Space, l: &Launcher, site: Site, from: f64) -> Mission {
         let craft = Craft::new(space);
-        let (window, target) = schedule(space, site, from);
+        let (window, target, planet) = schedule(space, site, from);
         let climb = ascent::plan(l, craft.mass(), site, target, window);
         // O relógio da rampa começa pouco antes da hora de lançar.
         let now = window - 600_000.0;
         let a = Ascent::new(l.clone(), craft.mass(), site, target, climb.kick, now);
         let s = a.state();
-        Mission { ascent: Some(a), status: Status::Pad, window, ..Mission::orbiting(space, s, now) }
+        let mut m = Mission { ascent: Some(a), status: Status::Pad, window, from, ..Mission::orbiting(space, s, now) };
+        m.brain.window = planet;
+        m
     }
 
     /// Já em órbita.
     pub fn orbiting(space: &Space, s: State, ms: f64) -> Mission {
         Mission {
             ascent: None, craft: Craft::new(space), s, ms, auto: true, status: Status::Cruise, nodes: vec![], origin: (ms, s), rev: 0, thrust: 0.0, nose: unit(s.v), cutoff: false,
-            space: space.clone(), brain: Brain::new(space), order: None, burning: None, check: ms + 60_000.0, thinking: None, release: 25.0, sync: false, window: ms,
+            space: space.clone(), brain: Brain::new(space), order: None, burning: None, check: ms + 60_000.0, thinking: None, release: 25.0, sync: false, window: ms, from: ms,
         }
     }
 

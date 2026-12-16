@@ -2,6 +2,7 @@
 
 use crate::{online, station, Shared};
 use boitata_bridge::motor::parse_eng;
+use boitata_bridge::simctl::SimCommand;
 use boitata_bridge::{profile::Kind, simulator::onboard_params};
 use boitata_core::msg::{Cmd, State};
 use boitata_core::params::Params;
@@ -55,6 +56,11 @@ pub enum Command {
     OnboardFetch { n: u16 },
     OnboardCancel,
     OnboardErase,
+    /// Controles do simulador.
+    Sim {
+        #[serde(rename = "do")]
+        action: SimCommand,
+    },
 }
 
 pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
@@ -112,7 +118,17 @@ pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
                 return Err("cancele a contagem antes de mudar a configuração dela".into());
             }
             let key = patch.key.is_some();
-            s.station.lock().unwrap().apply(*patch)?;
+            let nodes = |p: &boitata_bridge::profile::Profile| p.space.plan.as_ref().map_or(vec![], |p| p.nodes.clone());
+            let (was, plan) = {
+                let mut st = s.station.lock().unwrap();
+                let was = nodes(&st.profile);
+                st.apply(*patch)?;
+                (was, nodes(&st.profile))
+            };
+            // No treino, mexer nas queimas é assumir o comando da nave.
+            if was != plan && s.sim.lock().unwrap().as_ref().is_some_and(|x| x.state.mission.is_some()) {
+                s.link.sim_command(&SimCommand::Plan(plan))?;
+            }
             if key {
                 let k = s.station.lock().unwrap().key.clone();
                 s.link.set_key(&k);
@@ -193,6 +209,7 @@ pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
             }
             s.link.command(Cmd::LogErase, &[])
         }
+        Command::Sim { action } => s.link.sim_command(&action),
         Command::FlightDelete { n } => {
             s.flights.lock().unwrap().retain(|f| f.n != n);
             s.save_flights();

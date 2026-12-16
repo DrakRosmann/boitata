@@ -17,6 +17,8 @@ export class Ponte {
     /** Última mensagem de cada tipo. */
     this.last = {}
     this.events = []
+    /** Eventos por inteiro. */
+    this.ev = []
     this.track = []
   }
 
@@ -31,8 +33,8 @@ export class Ponte {
         this.last[m.type] = m
         if (m.type === 'telemetry') this.t = m
         else if (m.type !== 'launch') this.msgs.push(m)
-        if (m.type === 'events') this.events = m.events.map((e) => e.code)
-        if (m.type === 'event') this.events.push(m.event.code)
+        if (m.type === 'events') { this.ev = [...m.events]; this.events = m.events.map((e) => e.code) }
+        if (m.type === 'event') { this.ev.push(m.event); this.events.push(m.event.code) }
         if (m.type === 'track_reset') this.track = []
         if (m.type === 'track') this.track.push(...m.points)
         if (m.type === 'ack') this.texts.push(`${m.cmd}: ${m.result} ${m.reason}`)

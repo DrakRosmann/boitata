@@ -41,8 +41,9 @@ pub struct MissionState {
     pub network: bool,
     pub contact: bool,
     pub burning: bool,
-    /// Hora de lançar.
+    /// Hora de lançar, e a partir de quando ela foi procurada.
     pub window: f64,
+    pub from: f64,
     /// Próxima queima ou conferência da rota.
     pub next: Option<f64>,
     /// m/s que ainda dá.

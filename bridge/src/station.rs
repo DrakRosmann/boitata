@@ -5,6 +5,8 @@ use boitata_bridge::motor::Motor;
 use boitata_bridge::physics::{Rail, WindLayer};
 use boitata_bridge::planner::Site;
 use boitata_bridge::profile::Profile;
+use boitata_bridge::scenario::Scenario;
+use boitata_bridge::simulator::layers;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -76,6 +78,23 @@ impl Station {
         v
     }
 
+    /// Configuração de um cenário de treino, com uma contagem curta.
+    pub fn train(&mut self, s: &Scenario) {
+        self.site = Some(s.site);
+        self.profile = s.profile();
+        self.rail = Rail { tilt: s.rail.0, azimuth: s.rail.1, ..self.rail };
+        self.wind = layers(s.wind);
+        self.wind_source = "manual".into();
+        self.wind_time = 0;
+        self.launch = launch::Config {
+            count_s: 60,
+            holds: vec![],
+            checklist: vec!["Área de segurança livre de pessoas".into(), "Veículo e rampa conferidos".into()],
+            polls: vec!["Segurança".into(), "Lançamento".into()],
+            ..launch::Config::default()
+        };
+    }
+
     /// Confere tudo antes de mudar qualquer coisa.
     pub fn apply(&mut self, p: Patch) -> Result<(), String> {
         let mut s = self.clone();
@@ -142,7 +161,7 @@ pub struct Flight {
     pub predicted_apogee: Option<f64>,
     pub landing: Option<(f64, f64)>,
     pub landing_dist: Option<f64>,
-    /// "landed" ou "lost" (o sinal sumiu antes do pouso).
+    /// "landed", "orbit" (a nave ficou em órbita), "arrived" (chegou ao destino) ou "lost".
     pub outcome: String,
     pub log_file: Option<String>,
     /// Gravação baixada da memória do veículo.

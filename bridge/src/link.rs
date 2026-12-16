@@ -1,5 +1,6 @@
 //! Ligação com o rádio: lê e monta quadros, grava o voo, repete gravações e envia telecomandos.
 
+use boitata_bridge::simctl::{pack, SimCommand};
 use boitata_bridge::transport::Transport;
 use boitata_bridge::{file_stamp, now_ms, BVOO_MAGIC};
 use boitata_core::auth::{key_from_phrase, Key};
@@ -133,6 +134,7 @@ pub struct Link {
     pub up: Mutex<[Uplink; 2]>,
     key: Mutex<Key>,
     pub down: Mutex<Option<String>>,
+    sim_n: Mutex<u8>,
 }
 
 impl Link {
@@ -147,6 +149,7 @@ impl Link {
             up: Mutex::new([Uplink::new(TC_VEHICLE), Uplink::new(TC_PAD)]),
             key: Mutex::new([0; 32]),
             down: Mutex::new(None),
+            sim_n: Mutex::new(0),
         }
     }
 
@@ -159,6 +162,24 @@ impl Link {
             Source::Replay(p) => Some(p),
             _ => None,
         }
+    }
+
+    /// Só um simulador desta máquina (ou a gravação de um) mexe no relógio da estação.
+    pub fn trusts_sim(&self) -> bool {
+        match &self.source {
+            Source::Replay(_) => true,
+            Source::Live { conn, .. } => conn.lock().unwrap().as_ref().is_some_and(|t| t.local()),
+        }
+    }
+
+    pub fn sim_command(&self, c: &SimCommand) -> Result<(), String> {
+        if self.replay().is_some() || !self.trusts_sim() {
+            return Err("esse comando é só para o simulador".into());
+        }
+        for p in pack(c, true, &mut self.sim_n.lock().unwrap()) {
+            self.write(&p.to_frame());
+        }
+        Ok(())
     }
 
     /// Lê para sempre. Se o rádio for desligado, tenta reabrir a cada segundo.
