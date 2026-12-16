@@ -25,5 +25,5 @@ name = "boitata-bridge"
 path = "src/main.rs"
 
 [[bin]]
-name = "fake-vehicle"
+name = "boitata-vehicle"
 path = "src/bin/fake_vehicle.rs"

@@ -16,7 +16,7 @@ popd
 
 start "Boitata - ponte" cmd /k "target\release\boitata-bridge.exe"
 timeout /t 2 /nobreak >nul
-start "Boitata - veiculo simulado" cmd /k "target\release\fake-vehicle.exe %*"
+start "Boitata - veiculo simulado" cmd /k "target\release\boitata-vehicle.exe %*"
 start "Boitata - interface" cmd /k "cd gcs-web && npm run dev"
 timeout /t 6 /nobreak >nul
 start "" http://localhost:5173

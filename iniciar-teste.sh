@@ -17,7 +17,7 @@ pids=()
 trap 'kill "${pids[@]}" 2>/dev/null' EXIT INT TERM
 target/release/boitata-bridge & pids+=($!)
 sleep 1
-target/release/fake-vehicle "$@" & pids+=($!)
+target/release/boitata-vehicle "$@" & pids+=($!)
 (cd gcs-web && npm run dev -- --open) & pids+=($!)
 echo "Pronto: http://localhost:5173 — Ctrl+C encerra."
 wait

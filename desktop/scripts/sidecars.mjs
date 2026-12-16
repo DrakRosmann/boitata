@@ -21,7 +21,7 @@ console.log(`== ponte e simulador para ${target}`)
 execFileSync('cargo', args, { stdio: 'inherit' })
 mkdirSync(out, { recursive: true })
 const built = join(root, 'target', target !== host ? target : '', 'release')
-for (const name of ['boitata-bridge', 'fake-vehicle']) {
+for (const name of ['boitata-bridge', 'boitata-vehicle']) {
   copyFileSync(join(built, name + ext), join(out, `${name}-${target}${ext}`))
 }
 console.log(`== copiados para ${out}`)

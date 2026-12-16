@@ -2,7 +2,7 @@
 //!
 //! A janela mostra a mesma interface do `gcs-web/`. Este processo cuida do resto:
 //! sobe a ponte (`boitata-bridge`) e, no modo simulador, o veículo simulado
-//! (`fake-vehicle`), ambos empacotados junto com o app. Trocar de conexão é
+//! (`boitata-vehicle`), ambos empacotados junto com o app. Trocar de conexão é
 //! parar e subir a ponte de novo — as portas são liberadas pelo sistema e um
 //! travamento da ponte não derruba a janela.
 
@@ -399,7 +399,7 @@ fn start_link(app: tauri::AppHandle, sup: State<'_, Supervisor>, config: LinkCon
                 return Err(e);
             }
         };
-        match sidecar("fake-vehicle").and_then(|p| spawn(&p, &args, &[("BOITATA_KEY", key.as_str())]).map_err(|e| e.to_string())) {
+        match sidecar("boitata-vehicle").and_then(|p| spawn(&p, &args, &[("BOITATA_KEY", key.as_str())]).map_err(|e| e.to_string())) {
             Ok(mut c) => {
                 capture(&sup.log, "[simulador] ", c.stdout.take().unwrap());
                 capture(&sup.log, "[simulador] ", c.stderr.take().unwrap());

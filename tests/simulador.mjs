@@ -1,4 +1,4 @@
-// Testes de ponta a ponta contra o veículo simulado (fake-vehicle):
+// Testes de ponta a ponta contra o veículo simulado (boitata-vehicle):
 //   cargo build --bins && node tests/simulador.mjs
 // ONLY=texto roda só os cenários com o texto no nome.
 
@@ -29,7 +29,7 @@ async function pilha({ preset = 'alta_potencia', sim = [], bridge = [], veiculo 
     stop() { this.ponte.kill(); this.veiculo?.kill() },
   }
   await sleep(400)
-  if (veiculo) s.veiculo = run(bin('fake-vehicle'), ['--link', `udpout:127.0.0.1:${p.radio}`, '--preset', preset, '--lat', SITE.lat, '--lon', SITE.lon, '--elev', SITE.elev, ...sim])
+  if (veiculo) s.veiculo = run(bin('boitata-vehicle'), ['--link', `udpout:127.0.0.1:${p.radio}`, '--preset', preset, '--lat', SITE.lat, '--lon', SITE.lon, '--elev', SITE.elev, ...sim])
   return s
 }
 

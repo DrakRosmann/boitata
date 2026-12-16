@@ -43,7 +43,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": ["binaries/boitata-bridge", "binaries/fake-vehicle"],
+    "externalBin": ["binaries/boitata-bridge", "binaries/boitata-vehicle"],
     "linux": {
       "deb": { "depends": ["libudev1"] },
       "rpm": { "depends": ["systemd-libs"] }

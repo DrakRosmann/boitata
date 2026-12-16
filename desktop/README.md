@@ -1,6 +1,6 @@
 # App desktop
 
-A interface, a ponte (`boitata-bridge`) e o veículo simulado (`fake-vehicle`) numa janela só, com
+A interface, a ponte (`boitata-bridge`) e o veículo simulado (`boitata-vehicle`) numa janela só, com
 [Tauri 2](https://tauri.app).
 
 * A tela **Conectar** escolhe entre simulador, rádio serial, UDP, TCP e reprodução de um voo gravado.
