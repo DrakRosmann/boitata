@@ -38,7 +38,7 @@ funciona sem internet se for baixado antes.
 ![Descida no paraquedas piloto, com o pouso previsto](docs/img/voo.jpg)
 
 **Planejar.** Até quatro estágios, curvas de motor em `.eng` (as do ThrustCurve.org), paraquedas, vento por camadas
-digitado ou previsto, e cem voos sorteados para mostrar onde o foguete pode cair.
+digitado ou previsto, e 150 voos sorteados para mostrar onde o foguete pode cair.
 
 **Órbita.** Próximas passagens, azimute e elevação, Doppler e frequência a sintonizar, rotor de antena pelo Hamlib
 e os modos da nave. Os elementos vêm do CelesTrak, de um TLE colado ou do GPS de bordo.
