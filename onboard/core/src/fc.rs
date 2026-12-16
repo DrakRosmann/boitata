@@ -285,6 +285,11 @@ impl FlightComputer {
                     self.enter(State::Coast);
                     self.event(EventCode::Burnout, self.stage);
                 }
+                // Acelerômetro travado num valor alto: se já está caindo, o motor não está queimando.
+                let fell = !self.lockout && self.est.v < 0.0 && self.max_alt - self.est.h > 5.0;
+                if Self::held(&mut self.hold2_ms, fell, dt_ms, 300) {
+                    self.apogee();
+                }
             }
             State::Coast => {
                 if (self.stage as f32) < self.p(params::STAGES) && Self::held(&mut self.hold2_ms, kick, dt_ms, 100) {

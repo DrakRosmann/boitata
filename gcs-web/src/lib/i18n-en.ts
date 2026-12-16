@@ -7,6 +7,8 @@ export const EN: Record<string, string> = {
   "Meu veículo": "My vehicle",
   "O meu, como está em Planejar": "Mine, as set under Plan",
   "Mapa indisponível: este computador está sem WebGL. O resto da estação funciona.": "Map unavailable: this computer has no WebGL. The rest of the station works.",
+  "Exigir gravação a bordo": "Require onboard logging",
+  "inclui o tranco do paraquedas": "includes the parachute jolt",
   "Simulador": "Simulator",
   "Foguete, balão ou nave virtual, para treinar a contagem e testar sem hardware.": "A virtual rocket, balloon or spacecraft, to practise the countdown and test without hardware.",
   "Rádio serial": "Serial radio",

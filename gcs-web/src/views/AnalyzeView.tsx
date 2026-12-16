@@ -62,7 +62,7 @@ function ThisFlight() {
         <div className="sumgrid">
           <div className="scard"><h4>{tr('Apogeu')}</h4><b>{fmtDist(t?.max_alt ?? 0)}</b>{pl && <small>{tr('previsto {a}', { a: fmtDist(pl.apogee) })}</small>}</div>
           <div className="scard"><h4>{tr('Velocidade máxima')}</h4><b>{num(t?.max_v ?? 0, 0)}<small>m/s</small></b>{pl && pl.max_v > 0 && <small>{tr('previsto {a}', { a: `${num(pl.max_v, 0)} m/s` })}</small>}</div>
-          <div className="scard"><h4>{tr('Aceleração máxima')}</h4><b>{num(t?.max_g ?? 0, 1)}<small>g</small></b></div>
+          <div className="scard"><h4>{tr('Aceleração máxima')}</h4><b>{num(t?.max_g ?? 0, 1)}<small>g</small></b><small>{tr('inclui o tranco do paraquedas')}</small></div>
           <div className="scard"><h4>{tr('Duração')}</h4><b>{t?.t_flight != null ? fmtDuration(t.t_flight) : '—'}</b>{pl && <small>{tr('previsto {a}', { a: fmtDuration(pl.flight_s) })}</small>}</div>
         </div>
       )}

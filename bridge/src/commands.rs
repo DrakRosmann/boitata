@@ -2,7 +2,7 @@
 
 use crate::{online, station, Shared};
 use boitata_bridge::motor::parse_eng;
-use boitata_bridge::simulator::onboard_params;
+use boitata_bridge::{profile::Kind, simulator::onboard_params};
 use boitata_core::msg::{Cmd, State};
 use boitata_core::params::Params;
 use serde::Deserialize;
@@ -74,6 +74,12 @@ pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
             let p = s.station.lock().unwrap().profile.clone();
             for (n, v) in onboard_params(&p) {
                 set_param(s, n, v)?;
+            }
+            // Reserva por tempo, com folga sobre o apogeu previsto: abre o paraquedas mesmo se o
+            // acelerômetro travar e o estimador não perceber o apogeu.
+            let t = s.plan.lock().unwrap().as_ref().map_or(0.0, |r| r.t_apogee);
+            if p.kind == Kind::Rocket && t > 0.0 {
+                set_param(s, "APOGEE_TMR", (t * 1.2 + 2.0).ceil().min(900.0) as f32)?;
             }
             Ok(())
         }

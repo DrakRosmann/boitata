@@ -12,3 +12,4 @@ desktop/src-tauri/gen/
 /bridge/voos.json
 logs/
 *.json.tmp
+onboard/firmware/target/

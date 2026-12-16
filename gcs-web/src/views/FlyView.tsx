@@ -43,11 +43,11 @@ export function FlyView() {
       </nav>
 
       <div className="hud" role="group" aria-label={tr('Voo')}>
-        <div><span>{tr('Altura')}</span><b>{t?.known ? fmtDist(t.alt) : '—'}</b><small>{craft ? '' : `${tr('máx.')} ${fmtDist(t?.max_alt ?? 0)}`}</small></div>
-        <div><span>{tr('Vel. vertical')}</span><b>{t?.known ? `${num(t.vz, 0)} m/s` : '—'}</b><small>{craft ? '' : `${tr('máx.')} ${num(t?.max_v ?? 0, 0)} m/s`}</small></div>
+        <div><span>{tr('Altura')}</span><b>{t?.known ? fmtDist(t.alt) : '—'}</b><small>{craft ? '' : `${tr('máx.')} ${fmtDist(Math.max(t?.max_alt ?? 0, t?.alt ?? 0))}`}</small></div>
+        <div><span>{tr('Vel. vertical')}</span><b>{t?.known ? `${num(t.vz, 0)} m/s` : '—'}</b><small>{craft ? '' : `${tr('máx.')} ${num(Math.max(t?.max_v ?? 0, t?.vz ?? 0), 0)} m/s`}</small></div>
         <div className="mid"><span>{stateName(t?.state)}</span><b>{t?.t_flight != null ? `T+${fmtDuration(t.t_flight)}` : station.launch && station.launch.phase !== 'idle' ? '…' : '—'}</b><small>{s?.profile.name}</small></div>
         <div><span>Mach</span><b>{opt(t?.mach, 2)}</b><small>{opt(t?.speed, 0)} m/s</small></div>
-        <div><span>{tr('Aceleração')}</span><b>{opt(t?.g, 1)} g</b><small>{craft ? '' : `${tr('máx.')} ${num(t?.max_g ?? 0, 1)} g`}</small></div>
+        <div><span>{tr('Aceleração')}</span><b>{opt(t?.g, 1)} g</b><small>{craft ? '' : `${tr('máx.')} ${num(Math.max(t?.max_g ?? 0, t?.g ?? 0), 1)} g`}</small></div>
       </div>
 
       <aside className={`rp fly ${open ? '' : 'collapsed'}`}>

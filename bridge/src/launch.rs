@@ -27,6 +27,8 @@ pub struct Config {
     pub max_wind: f64,
     pub max_gust: f64,
     pub min_sats: u8,
+    /// Só conta com o computador de bordo gravando (desligue se o seu não grava).
+    pub require_log: bool,
     /// Raio da área de segurança, m: 95% dos pousos previstos têm de caber (0 = não confere).
     pub safe_radius: f64,
     pub checklist: Vec<String>,
@@ -43,6 +45,7 @@ impl Default for Config {
             max_wind: 9.0,
             max_gust: 12.0,
             min_sats: 6,
+            require_log: true,
             safe_radius: 0.0,
             checklist: s(&[
                 "Autorização do local e do espaço aéreo em dia",
@@ -168,7 +171,9 @@ impl Launch {
         add("battery", c.batt_ok, None, None, always);
         let sats = c.gps_sats.unwrap_or(0);
         add("gps", sats >= cfg.min_sats, Some(sats as f64), Some(cfg.min_sats as f64), 120);
-        add("logging", c.logging, None, None, 120);
+        if cfg.require_log {
+            add("logging", c.logging, None, None, 120);
+        }
         if let Some(w) = c.wind {
             add("wind", w <= cfg.max_wind, Some(w), Some(cfg.max_wind), 300);
         }

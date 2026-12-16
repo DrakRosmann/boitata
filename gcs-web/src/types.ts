@@ -26,6 +26,7 @@ export interface LaunchConfig {
   max_wind: number
   max_gust: number
   min_sats: number
+  require_log: boolean
   safe_radius: number
   checklist: string[]
   polls: string[]

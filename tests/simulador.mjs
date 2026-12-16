@@ -173,6 +173,16 @@ const falhas = await suite('Ponte + simulador', [
     verdade((await c.next('error', 3_000)).message.includes('desarme'), 'mensagem')
   })],
 
+  ['perfil: vai para o computador de bordo, com o temporizador de reserva', () => com({}, async (s, c) => {
+    await preparar(c)
+    const plano = c.last.plan.plan
+    c.send({ cmd: 'push_profile' })
+    const valor = (n) => c.last.params.values[n]
+    await c.until(() => valor('APOGEE_TMR') > 0, 15_000, 'temporizador gravado')
+    igual(valor('APOGEE_TMR'), Math.ceil(plano.t_apogee * 1.2 + 2), 'temporizador de reserva')
+    igual(valor('MAIN_ALT'), c.last.station.profile.recovery.main_alt, 'altura do principal')
+  })],
+
   ['rádio ruim: 30% de perda e ainda assim comanda e vê todos os eventos', () => com({ sim: ['--loss', '30', '--time-scale', '4'] }, async (s, c) => {
     await preparar(c)
     igual((await c.uplink('Arm')).result, 'Ok', 'armar')
@@ -201,7 +211,7 @@ const falhas = await suite('Ponte + simulador', [
       verdade(v.last.hello?.replay || (await v.until(() => v.last.hello, 2000, 'hello'), v.last.hello.replay), 'devia dizer que é reprodução')
       await v.until(() => v.events.includes('Landed'), 60_000, 'pouso na reprodução')
       igual([v.t.max_alt, v.events.filter((e) => e !== 'Boot').length], [ap, n], 'apogeu e eventos')
-      v.send({ cmd: 'replay', seek: 1, paused: true })
+      v.send({ cmd: 'replay', seek: 0.3, paused: true })
       await v.until(() => v.t.alt < 5 && !v.events.includes('Liftoff') && v.last.replay.paused, 5_000, 'voltar ao começo')
       v.send({ cmd: 'uplink', name: 'Arm' })
       verdade((await v.next('error', 3_000)).message.includes('reprodução'), 'mensagem')

@@ -473,3 +473,26 @@ mod tests {
         assert!(!crate::auth::verify(&key, TC_PAD, 3, signed, mac));
     }
 }
+
+#[cfg(test)]
+mod reference {
+    //! Os quadros de exemplo de `docs/protocolo.md`: quem escreve outro firmware se guia por eles.
+    use super::*;
+    use crate::{auth, frame::Packet};
+
+    fn hex(b: &[u8]) -> std::string::String {
+        b.iter().map(|x| std::format!("{x:02x}")).collect::<std::vec::Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn quadros_do_documento() {
+        let doc = include_str!("../../../docs/protocolo.md");
+        let ev = Event { t_ms: 18_250, n: 5, code: EventCode::Apogee as u8, arg: 1, alt: 1680.5, vz: -0.25 };
+        let tm = Packet::new(false, TM_VEHICLE | id::EVENT, 42, &ev.encode()).unwrap().to_frame();
+        let cmd = Command { cmd: Cmd::Arm as u8, counter: 7, args: Vec::new() };
+        let tc = Packet::new(true, TC_VEHICLE, 7, &cmd.encode(&auth::key_from_phrase("boitata"), TC_VEHICLE, 0x1234_5678)).unwrap().to_frame();
+        for (what, f) in [("armar", tc), ("evento", tm)] {
+            assert!(doc.contains(&hex(&f)), "{what}: {}", hex(&f));
+        }
+    }
+}

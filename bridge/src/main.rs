@@ -301,6 +301,7 @@ fn receive_loop(shared: Arc<Shared>) {
             link::Input::Reset => {
                 *s.vehicle.lock().unwrap() = Default::default();
                 s.emit(json!({"type": "track_reset"}));
+                s.emit(json!({"type": "events", "events": []}));
                 return;
             }
             link::Input::Item(i) => i,

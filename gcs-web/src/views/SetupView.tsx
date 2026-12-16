@@ -76,6 +76,7 @@ function CountPage() {
           <NumField label={tr('Vento máximo')} unit="m/s" min={0} max={60} value={c.max_wind} onCommit={(max_wind) => set({ max_wind })} />
           <NumField label={tr('Rajada máxima')} unit="m/s" min={0} max={60} value={c.max_gust} onCommit={(max_gust) => set({ max_gust })} />
           <TextField label={tr('Esperas programadas, em s antes do T−0')} value={c.holds.join(', ')} placeholder="60, 30" onCommit={(v) => set({ holds: v.split(/[,;\s]+/).map(Number).filter((x) => x > 0 && Number.isFinite(x)).map(Math.round) })} />
+          <label className="chk"><input type="checkbox" checked={c.require_log} onChange={(e) => set({ require_log: e.target.checked })} /> {tr('Exigir gravação a bordo')}</label>
         </div></div>
       <div className="card"><h3>{tr('Lista de verificação')}</h3><p className="desc">{tr('Um item por linha.')}</p><Lines key={c.checklist.join('|')} value={c.checklist} rows={10} onCommit={(v) => set({ checklist: lines(v) })} /></div>
       <div className="card"><h3>{tr('Quem vota GO ou NO-GO')}</h3><p className="desc">{tr('Uma função por linha. Todas precisam dizer GO antes de T−1 min.')}</p><Lines key={c.polls.join('|')} value={c.polls} rows={4} onCommit={(v) => set({ polls: lines(v) })} /></div>
