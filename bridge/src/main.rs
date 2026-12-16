@@ -326,7 +326,9 @@ fn on_news(s: &Arc<Shared>, n: state::News) {
         Event(e) => {
             tracing::info!("evento: {} a {:.0} m", e.code, e.alt);
             if e.code == "Armed" {
+                // Voo novo: as telas esquecem o anterior.
                 s.emit(json!({"type": "track_reset"}));
+                s.emit(json!({"type": "events", "events": []}));
             }
             let landed = e.code == "Landed";
             s.emit(json!({"type": "event", "event": e}));
@@ -490,7 +492,8 @@ async fn client(shared: Arc<Shared>, stream: tokio::net::TcpStream, url: String,
             json!({"type": "events", "events": v.events}),
         ]
     };
-    let rest = [shared.station.lock().unwrap().view(), shared.params_view(), shared.flights_view(), shared.plan_view(), shared.orbit_view(), shared.launch_view()];
+    let station = shared.station.lock().unwrap().view();
+    let rest = [station, shared.params_view(), shared.flights_view(), shared.plan_view(), shared.orbit_view(), shared.launch_view()];
     for m in first.into_iter().chain(rest) {
         sink.send(WsMsg::text(m.to_string())).await?;
     }

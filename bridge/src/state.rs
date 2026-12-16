@@ -68,6 +68,8 @@ pub struct Vehicle {
     drift: BTreeMap<i32, (f64, f64, f64)>,
     /// Velocidade vertical suavizada, para a previsão de pouso.
     sink: f64,
+    /// Quando começou a descida de paraquedas (ms de bordo).
+    descent_ms: Option<u32>,
 }
 
 fn class_name(c: u8) -> Option<&'static str> {
@@ -174,8 +176,8 @@ impl Vehicle {
                     if self.status.is_none_or(|o| o.session != s.session) {
                         news.push(News::Session { pad: false, session: s.session });
                         self.params.clear();
-                        // Reinício no chão: voo novo. Em voo, guarda o que se sabe.
-                        if !State::from_u8(s.state).is_some_and(|s| matches!(s, State::Boot | State::Ground)) || self.liftoff_ms.is_none() {
+                        // Reiniciou: os números dos eventos recomeçam.
+                        if self.status.is_some() {
                             self.seen.clear();
                         }
                     }
@@ -261,6 +263,7 @@ impl Vehicle {
             *e = (e.0 + (n.ve as f64 - e.0) * k, e.1 + (n.vn as f64 - e.1) * k, e.2 + 1.0);
         }
         self.sink += (n.vz as f64 - self.sink) * 0.1;
+        self.descent_ms = if matches!(st, Some(State::Descent | State::Drogue | State::Main)) { self.descent_ms.or(Some(n.t_ms)) } else { None };
         if self.liftoff_ms.is_some() || self.in_flight() {
             let t = n.t_ms as f64 / 1000.0;
             // Um ponto por pacote na subida; depois basta 1 por segundo.
@@ -347,13 +350,26 @@ impl Vehicle {
             return None;
         }
         let (lat, lon, _, _) = self.last_fix?;
-        let main = (st == Some(State::Drogue) && p.kind == Kind::Rocket).then(|| {
-            let last = p.rocket.stages.last();
-            let mass = p.rocket.payload_kg + last.map_or(0.0, |s| s.dry_kg + s.motor.total_kg - s.motor.propellant_kg);
+        let rocket = p.kind == Kind::Rocket;
+        let last = p.rocket.stages.last();
+        let mass = if rocket { p.rocket.payload_kg + last.map_or(0.0, |s| s.dry_kg + s.motor.total_kg - s.motor.propellant_kg) } else { p.balloon.payload_kg };
+        let main = (st == Some(State::Drogue) && rocket).then(|| {
             let at = self.params.get("MAIN_ALT").map_or(p.recovery.main_alt, |v| *v as f64);
             (at, terminal(mass, p.rocket.main.cda(), site.elev))
         });
-        Some(predict_landing((lat, lon), n.alt as f64, self.sink.min(-1.0), site.elev, &self.wind(planned), main))
+        // Logo depois do apogeu ele ainda está acelerando: a velocidade medida não diz nada, e
+        // vale a que o paraquedas do perfil daria. Passado o transitório, vale a medida.
+        let mut sink = self.sink.min(-1.0);
+        // (Sem `descent_ms`, o estado já mudou e a navegação da descida ainda não chegou.)
+        if self.descent_ms.is_none_or(|t| n.t_ms.saturating_sub(t) < 12_000) && !self.tracker {
+            let chute = match st {
+                Some(State::Main) => p.rocket.main,
+                _ if rocket => p.rocket.drogue,
+                _ => p.balloon.chute,
+            };
+            sink = -terminal(mass, chute.cda(), site.elev + n.alt as f64);
+        }
+        Some(predict_landing((lat, lon), n.alt as f64, sink, site.elev, &self.wind(planned), main))
     }
 
     pub fn onboard_sat(&self) -> Option<Sat> {

@@ -14,24 +14,28 @@ export class Ponte {
     this.t = null
     this.msgs = []
     this.texts = []
-    this.mission = null
-    this.binary = 0
+    /** Última mensagem de cada tipo. */
+    this.last = {}
+    this.events = []
+    this.track = []
   }
 
   connect(timeoutMs = 10_000) {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(this.url)
-      ws.binaryType = 'arraybuffer'
       const timer = setTimeout(() => reject(new Error(`sem conexão com ${this.url}`)), timeoutMs)
       ws.onopen = () => { clearTimeout(timer); this.ws = ws; resolve(this) }
       ws.onerror = () => { clearTimeout(timer); reject(new Error(`conexão recusada em ${this.url}`)) }
       ws.onmessage = (ev) => {
-        if (typeof ev.data !== 'string') { this.binary++; return }
         const m = JSON.parse(ev.data)
+        this.last[m.type] = m
         if (m.type === 'telemetry') this.t = m
-        else this.msgs.push(m)
-        if (m.type === 'statustext') this.texts.push(m.text)
-        if (m.type === 'vehicle_mission') this.mission = m
+        else if (m.type !== 'launch') this.msgs.push(m)
+        if (m.type === 'events') this.events = m.events.map((e) => e.code)
+        if (m.type === 'event') this.events.push(m.event.code)
+        if (m.type === 'track_reset') this.track = []
+        if (m.type === 'track') this.track.push(...m.points)
+        if (m.type === 'ack') this.texts.push(`${m.cmd}: ${m.result} ${m.reason}`)
         if (m.type === 'error') this.texts.push(`ERRO: ${m.message}`)
       }
     })
@@ -51,7 +55,7 @@ export class Ponte {
       await sleep(100)
     }
     const t = this.t
-    throw new Error(`prazo esgotado: ${desc}\n  estado: modo=${t?.mode} alt=${t?.alt_rel?.toFixed(1)} armado=${t?.armed} gps=${t?.gps?.fix}\n  últimas mensagens: ${this.texts.slice(-6).join(' | ')}`)
+    throw new Error(`prazo esgotado: ${desc}\n  estado: ${t?.state} alt=${t?.alt?.toFixed(1)} armado=${t?.armed} contagem=${this.last.launch?.phase}/${this.last.launch?.reason} eventos=${this.events}\n  últimas mensagens: ${this.texts.slice(-6).join(' | ')}`)
   }
 
   /** Próxima mensagem do tipo `type` (que chegar depois de agora). */
@@ -60,6 +64,13 @@ export class Ponte {
     let found = null
     await this.until(() => (found = this.msgs.slice(from).find((m) => m.type === type && pred(m))), timeoutMs, `mensagem ${type}`)
     return found
+  }
+
+  /** Manda um telecomando e espera a resposta do veículo. */
+  async uplink(name, arg) {
+    const r = this.next('ack', 8_000, (m) => m.cmd === name)
+    this.send({ cmd: 'uplink', name, arg })
+    return r
   }
 
   close() {
@@ -77,7 +88,7 @@ export function run(cmd, args, opts = {}) {
   return p
 }
 
-export const tempDir = (name) => mkdtempSync(join(tmpdir(), `aracua-${name}-`))
+export const tempDir = (name) => mkdtempSync(join(tmpdir(), `boitata-${name}-`))
 
 /** Distância em metros entre dois pontos {lat, lon}. */
 export function metros(a, b) {
@@ -85,11 +96,6 @@ export function metros(a, b) {
   const dl = (b.lat - a.lat) * r, dn = (b.lon - a.lon) * r
   const h = Math.sin(dl / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dn / 2) ** 2
   return 2 * R * Math.asin(Math.sqrt(h))
-}
-
-/** Ponto a `n` metros ao norte e `e` a leste de `p`. */
-export function desloca(p, n, e) {
-  return { lat: p.lat + n / 111_320, lon: p.lon + e / (111_320 * Math.cos((p.lat * Math.PI) / 180)) }
 }
 
 /** Executa os cenários em ordem e resume. */

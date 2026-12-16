@@ -1,0 +1,285 @@
+// Testes de ponta a ponta contra o veículo simulado (fake-vehicle):
+//   cargo build --bins && node tests/simulador.mjs
+// ONLY=texto roda só os cenários com o texto no nome.
+
+import { createServer } from 'node:net'
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { metros, Ponte, run, sleep, suite, tempDir } from './ponte.mjs'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const bin = (n) => process.env[`${n.toUpperCase().replaceAll('-', '_')}_BIN`] ?? join(root, 'target', process.env.PROFILE ?? 'debug', n)
+const SITE = { lat: -2.3733, lon: -44.3964, elev: 40 }
+let port = 28800
+
+/** Ponte + simulador em portas próprias (não esbarram num app aberto). */
+async function pilha({ preset = 'alta_potencia', sim = [], bridge = [], veiculo = true, dir = tempDir('teste') } = {}) {
+  const p = { ws: ++port, radio: ++port }
+  const ponteArgs = ['--ws', `127.0.0.1:${p.ws}`, '--link', `udpin:127.0.0.1:${p.radio}`, '--station-file', join(dir, 'estacao.json'), '--flights-file', join(dir, 'voos.json'), '--log-dir', join(dir, 'logs')]
+  const s = {
+    ...p, dir, url: `ws://127.0.0.1:${p.ws}`,
+    ponte: run(bin('boitata-bridge'), [...ponteArgs, ...bridge]),
+    veiculo: null,
+    async cliente(query = '') {
+      const c = await new Ponte(this.url + query).connect()
+      if (veiculo) await c.until(() => c.t?.connected && c.t.state, 15_000, 'telemetria do veículo')
+      return c
+    },
+    stop() { this.ponte.kill(); this.veiculo?.kill() },
+  }
+  await sleep(400)
+  if (veiculo) s.veiculo = run(bin('fake-vehicle'), ['--link', `udpout:127.0.0.1:${p.radio}`, '--preset', preset, '--lat', SITE.lat, '--lon', SITE.lon, '--elev', SITE.elev, ...sim])
+  return s
+}
+
+async function com(opts, fn) {
+  const s = await pilha(opts)
+  try {
+    await fn(s, await s.cliente())
+  } finally { s.stop() }
+}
+
+const igual = (a, b, o) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${o}: ${JSON.stringify(a)} em vez de ${JSON.stringify(b)}`) }
+const verdade = (x, o) => { if (!x) throw new Error(o) }
+
+/** Configura uma contagem curta, marca tudo e vota GO. */
+async function preparar(c, launch = {}) {
+  const base = c.last.station.launch
+  const cfg = { ...base, count_s: 14, holds: [], checklist: ['Área livre'], polls: ['Segurança'], ...launch }
+  c.send({ cmd: 'config_set', patch: { site: SITE, launch: cfg, rail: { length_m: 5, tilt: 4, azimuth: 90 }, wind: [{ alt: 10, speed: 4, from: 90 }, { alt: 1500, speed: 8, from: 105 }] } })
+  await c.until(() => c.last.station.launch.count_s === cfg.count_s && c.last.plan?.plan, 20_000, 'configuração e plano')
+  c.send({ cmd: 'check', index: 0, done: true })
+  c.send({ cmd: 'vote', who: 'Segurança', go: true })
+  await c.until(() => c.last.launch.done[0] && c.last.launch.votes['Segurança'], 5_000, 'lista e votação')
+}
+
+const falhas = await suite('Ponte + simulador', [
+  ['token: recusa sem ele e aceita com ele', async () => {
+    const s = await pilha({ bridge: ['--token', 'segredo'], veiculo: false })
+    try {
+      for (const q of ['', '/?token=outro']) {
+        if (await new Ponte(s.url + q).connect().then(() => true, () => false)) throw new Error(`conectou com ${q || 'nada'}`)
+      }
+      ;(await new Ponte(`${s.url}/?token=segredo`).connect()).close()
+    } finally { s.stop() }
+  }],
+
+  ['foguete: contagem, ignição pela caixa, voo, pouso e diário', () => com({ sim: ['--time-scale', '4'] }, async (s, c) => {
+    await preparar(c)
+    const r = await c.uplink('Arm')
+    igual([r.result, r.reason], ['Ok', 'None'], 'armar')
+    await c.until(() => c.t.state === 'Armed' && c.t.pad?.connected, 5_000, 'armado e com a caixa')
+    c.send({ cmd: 'count_start' })
+    await c.until(() => c.last.launch.phase === 'counting' && c.last.launch.left < 9 && c.t.pad.armed, 12_000, 'caixa armada na contagem final')
+    verdade(c.t.pad.siren, 'a sirene devia tocar')
+    await c.until(() => c.events.includes('Liftoff'), 12_000, 'decolagem')
+    verdade(c.last.launch.phase === 'flight' || (await sleep(400), c.last.launch.phase === 'flight'), 'fase de voo')
+    await c.until(() => c.t.state === 'Drogue' && c.t.landing, 30_000, 'previsão de pouso no piloto')
+    const previsto = c.t.landing
+    await c.until(() => c.events.includes('Landed'), 120_000, 'pouso')
+    igual(c.events, ['Armed', 'Liftoff', 'Burnout', 'Apogee', 'DrogueCmd', 'DrogueOk', 'MainCmd', 'MainOk', 'Landed'], 'eventos')
+    const erro = metros(previsto, c.t)
+    verdade(erro < 150, `pouso previsto a ${erro.toFixed(0)} m do real`)
+    const plano = c.last.plan.plan
+    verdade(Math.abs(c.t.max_alt / plano.apogee - 1) < 0.1, `apogeu ${c.t.max_alt} e previsto ${plano.apogee}`)
+    await c.until(() => c.last.flights.flights.length === 1, 5_000, 'diário')
+    const f = c.last.flights.flights[0]
+    verdade(f.outcome === 'landed' && f.max_alt > 1000 && f.log_file.endsWith('.bvoo'), JSON.stringify(f))
+    verdade(c.track.length > 100, `rastro com ${c.track.length} pontos`)
+  })],
+
+  ['contagem: critério não atendido segura e diz por quê', () => com({}, async (s, c) => {
+    await preparar(c, { count_s: 40 })
+    c.send({ cmd: 'count_start' })
+    // Ninguém armou: para em T-30.
+    await c.until(() => c.last.launch.phase === 'hold', 20_000, 'espera automática')
+    igual(c.last.launch.reason, 'armed', 'motivo')
+    c.send({ cmd: 'count_resume' })
+    const e = await c.next('error', 3_000)
+    verdade(e.message.includes('armed'), e.message)
+    await c.uplink('Arm')
+    await c.until(() => c.t.armed, 3_000, 'armar')
+    c.send({ cmd: 'count_resume' })
+    await c.until(() => c.last.launch.phase === 'counting', 3_000, 'retomar')
+    c.send({ cmd: 'vote', who: 'Segurança', go: false })
+    await c.until(() => c.last.launch.phase === 'hold' && c.last.launch.reason === 'nogo', 3_000, 'NO-GO')
+    c.send({ cmd: 'count_scrub' })
+    await c.until(() => c.last.launch.phase === 'idle', 3_000, 'cancelar')
+  })],
+
+  ['contagem: espera na contagem final desarma a caixa', () => com({}, async (s, c) => {
+    await preparar(c, { count_s: 13 })
+    await c.uplink('Arm')
+    await c.until(() => c.t.armed, 3_000, 'armar')
+    c.send({ cmd: 'count_start' })
+    await c.until(() => c.t.pad.armed, 10_000, 'caixa armada')
+    c.send({ cmd: 'count_hold' })
+    await c.until(() => !c.t.pad.armed && c.last.launch.phase === 'hold', 4_000, 'caixa desarmada')
+    verdade(c.last.launch.left >= 30, 'devia recomeçar de T-30')
+    verdade(!c.events.includes('Liftoff'), 'decolou')
+  })],
+
+  ['contagem: sem interface nenhuma, para sozinha', () => com({}, async (s, c) => {
+    await preparar(c, { count_s: 25, ignition: 'manual' })
+    await c.uplink('Arm')
+    await c.until(() => c.t.armed, 3_000, 'armar')
+    c.send({ cmd: 'count_start' })
+    await c.until(() => c.last.launch.phase === 'counting', 3_000, 'contar')
+    c.close()
+    await sleep(5_000)
+    const c2 = await s.cliente()
+    await c2.until(() => c2.last.launch.phase === 'hold' && c2.last.launch.reason === 'no_ui', 2_000, 'espera')
+  })],
+
+  ['falha de ignição: tempo de segurança', () => com({ sim: ['--fail', 'ignition'] }, async (s, c) => {
+    await preparar(c, { count_s: 12 })
+    await c.uplink('Arm')
+    await c.until(() => c.t.armed, 3_000, 'armar')
+    c.send({ cmd: 'count_start' })
+    await c.until(() => c.last.launch.phase === 'misfire', 35_000, 'falha de ignição')
+    verdade(c.t.pad.fired && !c.t.pad.armed && c.last.launch.safe_in > 50, 'caixa desarmada e tempo de segurança')
+    c.send({ cmd: 'count_start' })
+    verdade((await c.next('error', 3_000)).message.includes('segurança'), 'devia recusar')
+  })],
+
+  ['interface não aciona a caixa fora da contagem', () => com({}, async (s, c) => {
+    for (const name of ['PadArm', 'PadFire']) {
+      c.send({ cmd: 'uplink', name })
+      verdade((await c.next('error', 3_000)).message.includes('contagem'), name)
+    }
+  })],
+
+  ['chave: frase errada é ignorada, a certa comanda', () => com({ sim: ['--key', 'curupira'] }, async (s, c) => {
+    verdade(!c.t.default_key, 'não devia ser a chave de fábrica')
+    igual((await c.uplink('Buzzer', 1)).result, 'Timeout', 'com a chave errada')
+    await c.until(() => c.t.tc_bad > 0, 3_000, 'recusas contadas')
+    c.send({ cmd: 'config_set', patch: { key: 'curupira' } })
+    await c.until(() => c.last.station.has_key, 3_000, 'chave guardada')
+    igual((await c.uplink('Buzzer', 1)).result, 'Ok', 'com a chave certa')
+    await c.until(() => c.t.buzzer, 3_000, 'apito')
+    verdade(!JSON.stringify(c.msgs).includes('curupira'), 'a ponte mostrou a chave')
+  })],
+
+  ['parâmetros: lê, grava, recusa fora da faixa e com o veículo armado', () => com({}, async (s, c) => {
+    await c.until(() => Object.keys(c.last.params?.values ?? {}).length === c.last.params.defs.length, 8_000, 'lista de parâmetros')
+    c.send({ cmd: 'param_set', name: 'MAIN_ALT', value: 321 })
+    await c.until(() => c.last.params.values.MAIN_ALT === 321, 8_000, 'valor novo lido de volta')
+    c.send({ cmd: 'param_set', name: 'MAIN_ALT', value: 99999 })
+    await c.next('error', 3_000)
+    await c.uplink('Arm')
+    await c.until(() => c.t.armed, 3_000, 'armar')
+    c.send({ cmd: 'param_set', name: 'MAIN_ALT', value: 100 })
+    verdade((await c.next('error', 3_000)).message.includes('desarme'), 'mensagem')
+  })],
+
+  ['rádio ruim: 30% de perda e ainda assim comanda e vê todos os eventos', () => com({ sim: ['--loss', '30', '--time-scale', '4'] }, async (s, c) => {
+    await preparar(c)
+    igual((await c.uplink('Arm')).result, 'Ok', 'armar')
+    await c.until(() => c.t.loss > 10 && c.t.armed, 10_000, 'perda medida')
+    c.send({ cmd: 'count_start' })
+    await c.until(() => c.events.includes('Landed'), 180_000, 'pouso')
+    for (const e of ['Liftoff', 'Apogee', 'DrogueCmd', 'MainCmd']) verdade(c.events.includes(e), `perdeu ${e}`)
+  })],
+
+  ['reprodução: a gravação mostra o mesmo voo e não manda comandos', async () => {
+    const s = await pilha({ sim: ['--time-scale', '10'] })
+    let r
+    try {
+      const c = await s.cliente()
+      await preparar(c)
+      await c.uplink('Arm')
+      await c.until(() => c.t.armed, 3_000, 'armar')
+      c.send({ cmd: 'count_start' })
+      await c.until(() => c.events.includes('Landed'), 120_000, 'pouso')
+      const [ap, n] = [c.t.max_alt, c.events.length]
+      await sleep(1_500)
+      s.stop()
+      const log = readdirSync(join(s.dir, 'logs'))[0]
+      r = await pilha({ bridge: ['--replay', join(s.dir, 'logs', log), '--replay-speed', '20'], veiculo: false, dir: s.dir })
+      const v = await new Ponte(r.url).connect()
+      verdade(v.last.hello?.replay || (await v.until(() => v.last.hello, 2000, 'hello'), v.last.hello.replay), 'devia dizer que é reprodução')
+      await v.until(() => v.events.includes('Landed'), 60_000, 'pouso na reprodução')
+      igual([v.t.max_alt, v.events.filter((e) => e !== 'Boot').length], [ap, n], 'apogeu e eventos')
+      v.send({ cmd: 'replay', seek: 1, paused: true })
+      await v.until(() => v.t.alt < 5 && !v.events.includes('Liftoff') && v.last.replay.paused, 5_000, 'voltar ao começo')
+      v.send({ cmd: 'uplink', name: 'Arm' })
+      verdade((await v.next('error', 3_000)).message.includes('reprodução'), 'mensagem')
+      igual(v.last.flights.flights.length, 1, 'a reprodução não entra no diário')
+    } finally { s.stop(); r?.stop() }
+  }],
+
+  ['balão: solta, mede o vento, corta a linha e prevê o pouso', () => com({ preset: 'balao', sim: ['--time-scale', '20', '--release-after', '2'] }, async (s, c) => {
+    const perfil = c.last.hello.presets.find((p) => p.id === 'balao').profile
+    c.send({ cmd: 'config_set', patch: { profile: perfil, site: SITE, wind: [{ alt: 10, speed: 4, from: 90 }] } })
+    await c.until(() => c.last.plan?.plan?.apogee > 29_000, 15_000, 'plano do balão')
+    await c.uplink('Arm')
+    await c.until(() => c.t.state === 'Ascent' && c.t.alt > 2500, 60_000, 'subida')
+    verdade(c.t.env && c.t.env.temp < 20, 'sensores de ambiente')
+    igual((await c.uplink('Cutdown')).result, 'Ok', 'corte')
+    await c.until(() => c.t.state === 'Descent' && c.t.landing, 20_000, 'descida com previsão')
+    const previsto = c.t.landing
+    await c.until(() => c.events.includes('Landed'), 90_000, 'pouso')
+    const erro = metros(previsto, c.t)
+    verdade(erro < 400, `pouso previsto a ${erro.toFixed(0)} m do real, a ${c.t.dist.toFixed(0)} m da partida`)
+  })],
+
+  ['nave: órbita pelo rádio, passagens, Doppler, modos e rotor', async () => {
+    const alvos = []
+    const rotor = createServer((k) => k.on('data', (d) => { alvos.push(d.toString().trim()); k.write('RPRT 0\n') }))
+    await new Promise((r) => rotor.listen(0, '127.0.0.1', r))
+    const s = await pilha({ preset: 'nave' })
+    try {
+      const c = await s.cliente()
+      const perfil = c.last.hello.presets.find((p) => p.id === 'nave').profile
+      c.send({ cmd: 'config_set', patch: { profile: perfil, site: SITE, rotator: { on: true, addr: `127.0.0.1:${rotor.address().port}` } } })
+      await c.until(() => c.last.orbit?.onboard && c.last.orbit.passes.length > 3, 20_000, 'órbita e passagens')
+      await c.until(() => c.t.sat?.look?.el > 0 && Math.abs(c.t.sat.doppler) > 100, 5_000, 'nave em visada')
+      verdade(Math.abs(c.t.sat.alt_km - 500) < 25 && c.t.space.soc > 50, JSON.stringify(c.t.sat))
+      verdade(metros(c.t.sat, c.t) < 30_000, 'SGP4 e GPS de bordo discordam')
+      igual((await c.uplink('SetMode', 23)).result, 'Ok', 'modo ciência')
+      await c.until(() => c.t.state === 'Science' && c.t.payload_on, 3_000, 'ciência')
+      igual((await c.uplink('Arm')).reason, 'WrongVehicle', 'nave não arma')
+      await c.until(() => alvos.length > 1, 5_000, 'apontamento do rotor')
+      verdade(/^P \d+\.\d \d+\.\d$/.test(alvos[0]), alvos[0])
+    } finally { s.stop(); rotor.close() }
+  }],
+
+  ['rastreador GPS simples (NMEA) aparece no mapa', async () => {
+    const { createSocket } = await import('node:dgram')
+    const s = await pilha({ veiculo: false })
+    const u = createSocket('udp4')
+    try {
+      const c = await new Ponte(s.url).connect()
+      const frase = (b) => `$${b}*${[...b].reduce((a, x) => a ^ x.charCodeAt(0), 0).toString(16).toUpperCase().padStart(2, '0')}\r\n`
+      for (let i = 0; i < 5; i++) {
+        u.send(frase(`GPGGA,12351${i},0222.398,S,04423.784,W,1,08,0.9,${100 + i * 10}.0,M,0,M,,`), s.radio, '127.0.0.1')
+        await sleep(300)
+      }
+      await c.until(() => c.t.tracker && c.t.connected && Math.abs(c.t.lat + 2.3733) < 1e-3 && Math.abs(c.t.lon + 44.3964) < 1e-3, 3_000, 'posição')
+    } finally { u.close(); s.stop() }
+  }],
+
+  ['motor: importa .eng e recusa arquivo ruim; configuração sobrevive', async () => {
+    const s = await pilha({ veiculo: false })
+    try {
+      const c = await new Ponte(s.url).connect()
+      await c.until(() => c.last.station, 3_000, 'configuração')
+      c.send({ cmd: 'motors_import', text: '; inventado\nX200 54 300 0 0.2 0.5 Teste\n0.1 250\n0.9 180\n1.2 0\n' })
+      await c.until(() => c.last.station.motors.length === 1, 3_000, 'motor')
+      c.send({ cmd: 'motors_import', text: 'isto não é um motor' })
+      await c.next('error', 3_000)
+      c.send({ cmd: 'config_set', patch: { key: 'x1', site: SITE } })
+      await c.until(() => c.last.station.site, 3_000, 'local')
+      s.stop()
+      const salvo = JSON.parse(readFileSync(join(s.dir, 'estacao.json'), 'utf8'))
+      igual([salvo.motors[0].name, salvo.key, salvo.site.elev], ['Teste X200', 'x1', 40], 'arquivo')
+      writeFileSync(join(s.dir, 'voos.json'), '{estragado')
+      const n = await pilha({ veiculo: false, dir: s.dir })
+      const d = await new Ponte(n.url).connect()
+      await d.until(() => d.last.station?.motors.length === 1 && d.last.flights, 3_000, 'configuração relida')
+      n.stop()
+    } finally { s.stop() }
+  }],
+])
+process.exit(falhas ? 1 : 0)
