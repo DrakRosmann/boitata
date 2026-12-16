@@ -115,6 +115,17 @@ impl Estimator {
         Estimator { att: Quat::ID, up: [G0, 0.0, 0.0], p0: 101_325.0, gps_alt0: 0.0, have_ref: false, h: 0.0, v: 0.0, p: [1.0, 0.0, 1.0] }
     }
 
+    /// Referência da rampa: pressão e altitude do GPS.
+    pub fn reference(&self) -> (f32, f32) {
+        (self.p0, self.gps_alt0)
+    }
+
+    /// Continua um voo interrompido por um reinício. A atitude se perdeu: supõe o nariz para cima,
+    /// que erra pouco com o motor ligado e não faz diferença na subida livre.
+    pub fn resume(&mut self, p0: f32, gps_alt0: f32, h: f32, v: f32) {
+        *self = Estimator { att: Quat::from_up([G0, 0.0, 0.0]), p0, gps_alt0, have_ref: true, h, v, p: [25.0, 0.0, 25.0], ..Self::new() };
+    }
+
     /// Esquece a referência da rampa.
     pub fn zero(&mut self) {
         *self = Self::new();

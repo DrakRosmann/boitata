@@ -4,10 +4,10 @@
 use boitata_bridge::geo::{self, dist_bearing};
 use boitata_bridge::orbit::{tle_from_orbit, Sat};
 use boitata_bridge::physics::{air, terminal, WindLayer};
-use boitata_bridge::planner::{predict_landing, Site};
+use boitata_bridge::planner::{predict_impact, predict_landing, Site};
 use boitata_bridge::profile::{Kind, Profile};
 use boitata_core::frame::Packet;
-use boitata_core::msg::{self, deploy, flag, id, Ack, Class, Cmd, Env, Event, EventCode, Nav, Orbit, PadStatus, Param, Reason, Space, State, Status};
+use boitata_core::msg::{self, deploy, flag, id, Ack, Class, Cmd, Env, Event, EventCode, LogInfo, Nav, Orbit, PadStatus, Param, Reason, Space, State, Status};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -39,6 +39,8 @@ pub enum News {
     /// O computador de bordo é outro ou reiniciou.
     Session { pad: bool, session: u32 },
     Orbit,
+    LogInfo(LogInfo),
+    LogData(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -213,6 +215,8 @@ impl Vehicle {
                     news.push(News::Orbit);
                 }
             }
+            id::LOG_INFO => news.extend(LogInfo::decode(b).map(News::LogInfo)),
+            id::LOG_DATA => news.push(News::LogData(b.to_vec())),
             _ => {}
         }
         news
@@ -372,6 +376,32 @@ impl Vehicle {
         Some(predict_landing((lat, lon), n.alt as f64, sink, site.elev, &self.wind(planned), main))
     }
 
+    /// Onde bate se nenhum paraquedas abrir (na queima, se o motor parar agora). Também quando ele
+    /// foi comandado e a descida mostra que não abriu. Devolve o lugar, segundos, m/s.
+    pub fn impact(&self, site: Site, p: &Profile, planned: &[WindLayer]) -> Option<((f64, f64), f64, f64)> {
+        let n = self.nav?;
+        if p.kind != Kind::Rocket || self.landed_ms.is_some() || n.alt < 5.0 || self.tracker {
+            return None;
+        }
+        let (lat, lon, _, _) = self.last_fix?;
+        let stages = &p.rocket.stages;
+        let i = (self.status?.stage.max(1) as usize - 1).min(stages.len() - 1);
+        let st = &stages[i];
+        // O propelente do estágio atual conta como queimado: é o caso que vai mais longe.
+        let mass = p.rocket.payload_kg + st.dry_kg + st.motor.total_kg - st.motor.propellant_kg + stages[i + 1..].iter().map(|s| s.dry_kg + s.motor.total_kg).sum::<f64>();
+        let free = match self.state()? {
+            State::Boost | State::Coast | State::Ballistic => true,
+            s @ (State::Drogue | State::Main) => {
+                let chute = if s == State::Main { p.rocket.main } else { p.rocket.drogue };
+                let t = self.descent_ms.map_or(0, |t| n.t_ms.saturating_sub(t));
+                t > 4000 && -n.vz as f64 > 1.8 * terminal(mass, chute.cda(), site.elev + n.alt as f64)
+            }
+            _ => false,
+        };
+        let cda = st.cd * std::f64::consts::PI * st.diameter_m.powi(2) / 4.0;
+        free.then(|| predict_impact((lat, lon), n.alt as f64, [n.ve as f64, n.vn as f64, n.vz as f64], mass, cda, site.elev, &self.wind(planned)))
+    }
+
     pub fn onboard_sat(&self) -> Option<Sat> {
         let (a, b) = tle_from_orbit(&self.orbit?);
         Sat::from_tle("", &a, &b).ok()
@@ -393,6 +423,7 @@ impl Vehicle {
         let away = site.zip(pos).map(|(s, p)| dist_bearing((s.lat, s.lon), p));
         let look = site.and_then(|s| self.look(s));
         let land = site.and_then(|s| self.landing(s, p, planned));
+        let hit = site.and_then(|s| self.impact(s, p, planned));
         let msl = if self.nav.is_some() { site.map_or(0.0, |s| s.elev) + n.alt.max(0.0) as f64 } else { 0.0 };
         let speed = (n.vz as f64).hypot((n.vn as f64).hypot(n.ve as f64));
         let pad = self.pad.map(|p| {
@@ -425,6 +456,7 @@ impl Vehicle {
             "pos_at": self.last_fix.map(|f| f.3),
             "dist": away.map(|a| a.0), "bearing": away.map(|a| a.1), "look": look.map(|(az, el, r)| json!({"az": az, "el": el, "range": r})),
             "landing": land.map(|((la, lo), eta)| json!({"lat": la, "lon": lo, "eta": eta, "dist": site.map(|s| dist_bearing((s.lat, s.lon), (la, lo)).0)})),
+            "impact": hit.map(|((la, lo), eta, v)| json!({"lat": la, "lon": lo, "eta": eta, "v": v, "dist": site.map(|s| dist_bearing((s.lat, s.lon), (la, lo)).0)})),
             "loss": if rx + lost > 0 { lost as f64 * 100.0 / (rx + lost) as f64 } else { 0.0 }, "rate": rx as f64 / 5.0, "received": self.received, "lost": self.lost,
             "pad": pad, "env": env, "space": space,
         })

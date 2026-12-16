@@ -31,6 +31,8 @@ pub struct Config {
     pub require_log: bool,
     /// Raio da área de segurança, m: 95% dos pousos previstos têm de caber (0 = não confere).
     pub safe_radius: f64,
+    /// A queda sem paraquedas também tem de caber nela.
+    pub safe_ballistic: bool,
     pub checklist: Vec<String>,
     pub polls: Vec<String>,
 }
@@ -47,6 +49,7 @@ impl Default for Config {
             min_sats: 6,
             require_log: true,
             safe_radius: 0.0,
+            safe_ballistic: true,
             checklist: s(&[
                 "Autorização do local e do espaço aéreo em dia",
                 "Área de segurança livre de pessoas",

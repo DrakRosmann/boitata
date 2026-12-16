@@ -5,9 +5,11 @@ use crate::planner::Site;
 use crate::profile::*;
 use crate::{geo, now_ms, orbit, Rng};
 use boitata_core::auth::Key;
-use boitata_core::fc::{FlightComputer, Gps, Outputs, Sensors};
+use boitata_core::fc::{FlightComputer, Gps, Outputs, Sensors, TxQueue};
+use boitata_core::log::{Medium, Recorder, BLOCK, WORD};
 use boitata_core::msg::{self, Class, Env, Space as SpaceTm, State};
 use boitata_core::pad::{PadInputs, PadOutputs};
+use boitata_core::resume::{Snapshot, SIZE};
 use clap::ValueEnum;
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
@@ -26,6 +28,8 @@ pub enum Fail {
     Continuity,
     /// O rádio some durante a subida.
     Radio,
+    /// O computador de bordo reinicia no meio da subida.
+    Reset,
 }
 
 pub struct Config {
@@ -217,7 +221,7 @@ impl Sim {
         self.gust += (self.rng.gauss() * 0.8 - self.gust) * dt * 0.5;
         self.batt -= dt * 2e-5;
         let n = |r: &mut Rng, s: f64| r.gauss() * s;
-        let mut s = Sensors { t_ms: (t * 1000.0) as u32, batt_v: (self.batt + n(&mut self.rng, 0.01)) as f32, batt_a: 0.18, logging: true, ready: [!self.opened[0], !self.opened[1]], opened: self.opened, ..Default::default() };
+        let mut s = Sensors { t_ms: (t * 1000.0) as u32, batt_v: (self.batt + n(&mut self.rng, 0.01)) as f32, batt_a: 0.18, ready: [!self.opened[0], !self.opened[1]], opened: self.opened, ..Default::default() };
         // A chave de confirmação e o paraquedas vêm depois do pulso.
         for (ch, f) in [(0, Fail::Drogue), (1, Fail::Main)] {
             if self.last.deploy[ch] && !self.fails(f) {
@@ -400,4 +404,103 @@ pub fn onboard_params(p: &Profile) -> Vec<(&'static str, f32)> {
         ("DROGUE_ALT", p.recovery.drogue_alt as f32),
         ("DROGUE_DLY", p.recovery.drogue_delay as f32),
     ]
+}
+
+/// Memória de gravação com as regras da flash da placa: só se escreve onde está apagado.
+struct Memory(Vec<u8>);
+
+impl Medium for Memory {
+    fn size(&self) -> u32 {
+        self.0.len() as u32
+    }
+    fn read(&mut self, at: u32, b: &mut [u8]) -> bool {
+        let at = at as usize;
+        self.0.get(at..at + b.len()).map(|s| b.copy_from_slice(s)).is_some()
+    }
+    fn write(&mut self, at: u32, b: &[u8; WORD]) -> bool {
+        let at = at as usize;
+        let Some(s) = self.0.get_mut(at..at + WORD).filter(|s| s.iter().all(|x| *x == 0xFF)) else { return false };
+        s.copy_from_slice(b);
+        true
+    }
+}
+
+/// O mesmo que a placa reserva: sete setores de 128 KB.
+const MEMORY: usize = 7 * 128 * 1024;
+
+/// A placa em volta do computador de voo: o que sobrevive a um reinício e a gravação a bordo.
+pub struct Board {
+    pub fc: FlightComputer,
+    profile: Profile,
+    key: Key,
+    session: Rng,
+    snapshot: Option<[u8; SIZE]>,
+    memory: Memory,
+    log: Recorder,
+    /// Reinício em andamento: segundos que faltam, e o relógio da placa em que ligou.
+    down: f64,
+    boot_ms: u32,
+    /// Falha `reset`: já aconteceu.
+    failed: bool,
+}
+
+impl Board {
+    pub fn new(p: &Profile, key: Key, seed: u64) -> Board {
+        let mut session = Rng::new(seed);
+        let fc = flight_computer(p, key, session.next_u64() as u32);
+        let mut b = Board { fc, profile: p.clone(), key, session, snapshot: None, memory: Memory(vec![0xFF; MEMORY]), log: Recorder::empty(), down: 0.0, boot_ms: 0, failed: false };
+        b.log.open(&mut b.memory);
+        b
+    }
+
+    /// Quadros de cada voo na memória, para conferir a gravação sem passar pelo rádio.
+    pub fn recorded(&self) -> Vec<Vec<boitata_core::frame::Packet>> {
+        let block = |i: u16| self.memory.0[i as usize * BLOCK..][..BLOCK].try_into().unwrap();
+        self.log.info().flights.iter().map(|f| crate::onboard::packets(&(f.first..f.first + f.blocks).map(block).collect::<Vec<_>>(), f.n).0).collect()
+    }
+    pub fn memory_used(&self) -> f64 {
+        1.0 - self.log.free() as f64 * BLOCK as f64 / MEMORY as f64
+    }
+
+    pub fn reset(&mut self, down: f64) {
+        tracing::info!("reiniciando o computador de voo");
+        // Os parâmetros ficam na flash.
+        let params = self.fc.params.clone();
+        self.fc = flight_computer(&self.profile, self.key, self.session.next_u64() as u32);
+        self.fc.params = params;
+        if let Some(s) = self.snapshot.as_ref().and_then(Snapshot::decode) {
+            self.fc.wake(s, true);
+        }
+        self.log.open(&mut self.memory);
+        self.down = down;
+    }
+
+    /// Um passo de `dt` segundos da placa, com os sensores do mundo simulado.
+    pub fn step(&mut self, sim: &mut Sim, dt: f64, tx: &mut TxQueue) {
+        let mut s = sim.step(dt);
+        if self.down > 0.0 {
+            self.down -= dt;
+            self.boot_ms = s.t_ms;
+            sim.feedback(&self.fc, Outputs { payload: self.fc.status().flags & msg::flag::PAYLOAD != 0, ..Default::default() });
+            return;
+        }
+        s.t_ms -= self.boot_ms;
+        s.logging = self.fc.class != Class::Spacecraft && self.log.ok();
+        let out = self.fc.step(&s, tx);
+        self.snapshot = self.fc.snapshot().map(|s| s.encode());
+        if self.log.step(&mut self.fc, tx, &mut self.memory) {
+            self.memory.0.fill(0xFF);
+            self.log.open(&mut self.memory);
+        }
+        for _ in 0..4 {
+            self.log.write(&mut self.memory);
+        }
+        sim.feedback(&self.fc, out);
+        if out.reboot {
+            self.reset(1.0);
+        } else if sim.fails(Fail::Reset) && !self.failed && matches!(self.fc.state, State::Coast | State::Ascent) && self.fc.vz() < if self.fc.class == Class::Rocket { 60.0 } else { f32::MAX } {
+            self.failed = true;
+            self.reset(0.8);
+        }
+    }
 }

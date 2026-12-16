@@ -6,11 +6,14 @@
 #![no_std]
 #![no_main]
 
+mod backup;
+
 use boitata_core::{
     auth,
     drivers::{dps310, icm42688, ina238, ubx},
     fc::{FlightComputer, Gps, Sensors, TxQueue},
     frame::{Deframer, Item, Packet},
+    log,
     msg::{Class, State},
     params, store,
 };
@@ -47,6 +50,10 @@ const OPEN_US: u32 = 2000;
 /// Último setor do banco 2, longe do programa: gravar nele não para a execução.
 const STORE_AT: u32 = 2 * 1024 * 1024 - STORE_SIZE;
 const STORE_SIZE: u32 = 128 * 1024;
+/// O resto do banco 2 guarda os voos: 896 KB.
+const LOG_AT: u32 = 1024 * 1024;
+const LOG_SIZE: u32 = STORE_AT - LOG_AT;
+const FLASH_BASE: u32 = 0x0800_0000;
 
 bind_interrupts!(struct Irqs {
     UART7 => usart::BufferedInterruptHandler<peripherals::UART7>;
@@ -170,29 +177,73 @@ impl Slow {
     }
 }
 
-struct Store {
+/// Lê a flash sem travar num trecho que ficou pela metade: um erro duplo de ECC viraria falha de
+/// barramento, e a placa reiniciaria para sempre.
+fn quiet_read(at: u32, b: &mut [u8]) {
+    const BFHFNMIGN: u32 = 1 << 8;
+    // SAFETY: endereços dentro da flash (quem chama confere); CCR volta ao valor de antes, e as
+    // interrupções ficam paradas só por esta cópia curta.
+    unsafe {
+        let scb = &*SCB::PTR;
+        let ccr = scb.ccr.read();
+        core::arch::asm!("cpsid f");
+        scb.ccr.write(ccr | BFHFNMIGN);
+        cortex_m::asm::dsb();
+        for (i, x) in b.iter_mut().enumerate() {
+            *x = ((FLASH_BASE + at) as *const u8).add(i).read_volatile();
+        }
+        cortex_m::asm::dsb();
+        scb.ccr.write(ccr);
+        core::arch::asm!("cpsie f");
+    }
+}
+
+/// Parâmetros no último setor e, antes dele, a gravação dos voos.
+struct Disk {
     flash: Flash<'static, Blocking>,
     next: u32,
 }
 
-impl Store {
+impl Disk {
     /// Lê os parâmetros. Só aqui, com o veículo parado na bancada ou na rampa, o setor é apagado.
-    fn open(mut flash: Flash<'static, Blocking>) -> (Store, params::Params) {
-        let (found, mut next) = store::scan(STORE_SIZE, |at, b| flash.blocking_read(STORE_AT + at, b).is_ok());
+    fn open(flash: Flash<'static, Blocking>, flying: bool) -> (Disk, params::Params) {
+        let (found, next) = store::scan(STORE_SIZE, |at, b| {
+            quiet_read(STORE_AT + at, b);
+            true
+        });
         let p = found.unwrap_or_default();
-        if next + 64 * store::RECORD as u32 > STORE_SIZE && flash.blocking_erase(STORE_AT, STORE_AT + STORE_SIZE).is_ok() {
-            next = 0;
-            let mut s = Store { flash, next };
-            s.save(&p);
-            return (s, p);
+        let mut d = Disk { flash, next };
+        // No meio de um voo retomado não há tempo para apagar nada.
+        if !flying && next + 64 * store::RECORD as u32 > STORE_SIZE && d.flash.blocking_erase(STORE_AT, STORE_AT + STORE_SIZE).is_ok() {
+            d.next = 0;
+            d.save(&p);
         }
-        (Store { flash, next }, p)
+        (d, p)
     }
     fn save(&mut self, p: &params::Params) {
         if self.next + store::RECORD as u32 <= STORE_SIZE {
             let _ = self.flash.blocking_write(STORE_AT + self.next, &store::encode(p));
             self.next += store::RECORD as u32;
         }
+    }
+    fn erase_log(&mut self) {
+        let _ = self.flash.blocking_erase(LOG_AT, LOG_AT + LOG_SIZE);
+    }
+}
+
+impl log::Medium for Disk {
+    fn size(&self) -> u32 {
+        LOG_SIZE
+    }
+    fn read(&mut self, at: u32, b: &mut [u8]) -> bool {
+        let ok = at + b.len() as u32 <= LOG_SIZE;
+        if ok {
+            quiet_read(LOG_AT + at, b);
+        }
+        ok
+    }
+    fn write(&mut self, at: u32, b: &[u8; log::WORD]) -> bool {
+        at + log::WORD as u32 <= LOG_SIZE && self.flash.blocking_write(LOG_AT + at, b).is_ok()
     }
 }
 
@@ -305,10 +356,23 @@ async fn main(spawner: Spawner) {
     // Sessão sorteada a cada partida: um comando gravado no voo anterior não vale neste.
     let session = rng::Rng::new(p.RNG, Irqs).next_u32();
     let class = if option_env!("BOITATA_CLASS") == Some("sonda") { Class::Probe } else { Class::Rocket };
-    let (mut disk, saved) = Store::open(Flash::new_blocking(p.FLASH));
+    // A foto do voo, se a placa reiniciou no meio de um.
+    let (mut backup, warm) = backup::Backup::open();
+    let snapshot = backup.load().filter(|s| s.class == class);
+    let (mut disk, saved) = Disk::open(Flash::new_blocking(p.FLASH), snapshot.is_some());
+    if backup.take_erase() && snapshot.is_none() {
+        disk.erase_log();
+    }
+    static REC: StaticCell<log::Recorder> = StaticCell::new();
+    let rec = REC.init(log::Recorder::empty());
+    rec.open(&mut disk);
     static FC: StaticCell<FlightComputer> = StaticCell::new();
     let fc = FC.init(FlightComputer::new(class, auth::key_from_phrase(KEY), session));
     fc.params = saved;
+    if let Some(s) = snapshot {
+        fc.wake(s, warm);
+    }
+    let mut resumed = false;
     let mut crc = fc.params.crc();
     let mut changed: Option<u32> = None;
 
@@ -336,6 +400,8 @@ async fn main(spawner: Spawner) {
             sum.2 += 1;
         }
         if !tick.is_multiple_of(5) {
+            // Uma palavra por volta: 16 KB/s, o quádruplo do que a subida gera.
+            rec.write(&mut disk);
             continue;
         }
         dog.pet();
@@ -364,12 +430,21 @@ async fn main(spawner: Spawner) {
             batt_a: amps,
             ready: locked,
             opened: locked.map(|l| !l),
+            logging: rec.ok(),
             ..Default::default()
         };
         while let Ok(p) = COMMANDS.try_receive() {
             fc.command(&p, &mut queue);
         }
         let out = fc.step(&sensors, &mut queue);
+        let snapshot = fc.snapshot();
+        backup.save(snapshot);
+        if fc.resumes > 0 && !resumed {
+            // As travas que o voo já tinha aberto continuam abertas.
+            resumed = true;
+            opened = snapshot.map_or([false; 2], |s| s.commanded);
+        }
+        let erase = rec.step(fc, &mut queue, &mut disk);
 
         // O servo fica aberto depois do pulso; volta a fechar no chão, para a próxima montagem.
         let ground = matches!(fc.state, State::Boot | State::Ground);
@@ -414,7 +489,10 @@ async fn main(spawner: Spawner) {
                 ticker.reset();
             }
         }
-        if out.reboot {
+        if erase {
+            backup.ask_erase();
+        }
+        if out.reboot || erase {
             // Dá tempo de a confirmação sair pelo rádio.
             Timer::after_millis(200).await;
             SCB::sys_reset();

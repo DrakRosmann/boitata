@@ -14,9 +14,11 @@ mod station;
 use boitata_bridge::orbit::{Pass, Sat};
 use boitata_bridge::planner::{self, Plan};
 use boitata_bridge::profile::{presets, Kind};
-use boitata_bridge::{geo, motor, now_ms};
+use boitata_bridge::onboard::{self, Download};
+use boitata_bridge::{file_stamp, geo, motor, now_ms};
 use boitata_core::frame::Item;
-use boitata_core::msg::{flag, AckResult, State};
+use boitata_core::log;
+use boitata_core::msg::{flag, AckResult, LogInfo, State};
 use boitata_core::params;
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
@@ -76,6 +78,13 @@ pub struct Tracked {
     pub computed: u64,
 }
 
+/// Memória de gravação do veículo: o que ele diz ter e o que está sendo baixado.
+#[derive(Default)]
+pub struct Onboard {
+    pub info: Option<LogInfo>,
+    pub download: Option<Download>,
+}
+
 pub struct Shared {
     pub link: link::Link,
     pub vehicle: Mutex<state::Vehicle>,
@@ -86,6 +95,7 @@ pub struct Shared {
     /// Pedido de plano mais novo: os anteriores são descartados ao terminar.
     pub plan_seq: AtomicU64,
     pub tracked: Mutex<Tracked>,
+    pub onboard: Mutex<Onboard>,
     pub aim: rotator::Aim,
     pub tx: broadcast::Sender<Arc<String>>,
     pub clients: AtomicUsize,
@@ -224,7 +234,11 @@ impl Shared {
             pad_armed: pf(flag::PAD_ARMED),
             wind: pad.map(|p| p.wind as f64).filter(|w| w.is_finite()).or(forecast),
             gust: pad.map(|p| p.gust as f64).filter(|w| w.is_finite()),
-            range: plan.as_ref().zip(st.site).map(|(p, s)| geo::dist_bearing((s.lat, s.lon), p.center).0 + p.r95),
+            range: plan.as_ref().zip(st.site).map(|(p, s)| {
+                let reach = |c, r95| geo::dist_bearing((s.lat, s.lon), c).0 + r95;
+                let fall = p.ballistic.as_ref().filter(|_| st.launch.safe_ballistic).map_or(0.0, |b| reach(b.center, b.r95));
+                reach(p.center, p.r95).max(fall)
+            }),
             ui: self.clients.load(Ordering::SeqCst) > 0,
         }
     }
@@ -257,6 +271,115 @@ impl Shared {
         r
     }
 
+    // ---------- gravação de bordo ----------
+
+    pub fn onboard_view(&self) -> Value {
+        let o = self.onboard.lock().unwrap();
+        let flights: Vec<Value> = o.info.iter().flat_map(|i| &i.flights).map(|f| json!({"n": f.n, "bytes": f.blocks as usize * log::BLOCK})).collect();
+        json!({
+            "type": "onboard",
+            "total": o.info.as_ref().map(|i| i.total as usize * log::BLOCK), "used": o.info.as_ref().map(|i| i.used as usize * log::BLOCK),
+            "flights": flights,
+            "download": o.download.as_ref().map(|d| json!({"n": d.flight.n, "done": d.progress().0, "total": d.progress().1})),
+        })
+    }
+
+    pub fn onboard_fetch(&self, n: u16) -> Result<(), String> {
+        if self.link.log_dir.is_none() {
+            return Err("a ponte está sem pasta de gravações (--no-log)".into());
+        }
+        {
+            let mut o = self.onboard.lock().unwrap();
+            let f = o.info.as_ref().and_then(|i| i.flights.iter().find(|f| f.n == n)).copied().ok_or("esse voo não está na memória do veículo")?;
+            o.download = Some(Download::new(f));
+        }
+        self.onboard_pump();
+        self.emit(self.onboard_view());
+        Ok(())
+    }
+
+    /// Pede os próximos blocos, quando é hora.
+    fn onboard_pump(&self) {
+        let ask = self.onboard.lock().unwrap().download.as_mut().and_then(Download::next);
+        if let Some((first, count)) = ask {
+            let [a, b] = first.to_be_bytes();
+            if let Err(e) = self.link.command(boitata_core::msg::Cmd::LogRead, &[a, b, count]) {
+                self.onboard.lock().unwrap().download = None;
+                self.error(format!("gravação de bordo: {e}"));
+                self.emit(self.onboard_view());
+            }
+        }
+    }
+
+    /// Baixou tudo: grava o arquivo e liga ao diário, completando o que o rádio não trouxe.
+    fn onboard_save(&self, d: &Download) -> Result<String, String> {
+        let folder = self.link.log_dir.as_ref().ok_or("sem pasta de gravações")?;
+        let (packets, bad) = d.packets();
+        if packets.is_empty() {
+            return Err("a gravação de bordo veio vazia ou ilegível".into());
+        }
+        // Refaz o voo como se ele chegasse pelo rádio agora.
+        let mut v = state::Vehicle::default();
+        for p in &packets {
+            v.on_packet(p, 0);
+        }
+        // No mesmo relógio de bordo, dá para saber a hora; depois de religado, vale a de agora.
+        let now = now_ms();
+        let last = packets.iter().rev().find_map(onboard::time_of).unwrap_or(0);
+        let clock = self.vehicle.lock().unwrap().nav.map_or(0, |n| n.t_ms);
+        let liftoff = v.liftoff_ms.unwrap_or(0);
+        let known = self.flights.lock().unwrap().iter().rposition(|f| f.liftoff_ms == liftoff && liftoff > 0 && Some(f.kind.as_str()) == v.kind());
+        let end = match known {
+            Some(i) => self.flights.lock().unwrap()[i].at + last.saturating_sub(liftoff) as u64,
+            None => now - clock.saturating_sub(last) as u64,
+        };
+        let path = folder.join(format!("{}_bordo-{}.bvoo", file_stamp(end), d.flight.n));
+        std::fs::create_dir_all(folder).and_then(|()| std::fs::write(&path, onboard::to_bvoo(&packets, end))).map_err(|e| format!("{}: {e}", path.display()))?;
+        tracing::info!("gravação de bordo em {} ({} quadros, {bad} blocos estragados)", path.display(), packets.len());
+        let file = path.display().to_string();
+        let st = self.station.lock().unwrap().clone();
+        let status = v.status.unwrap_or_default();
+        {
+            let mut all = self.flights.lock().unwrap();
+            let i = known.unwrap_or_else(|| {
+                let n = all.iter().map(|f| f.n).max().unwrap_or(0) + 1;
+                all.push(station::Flight { n, at: end.saturating_sub(last.saturating_sub(liftoff) as u64), vehicle: st.profile.name.clone(), kind: v.kind().unwrap_or("").into(), outcome: "lost".into(), liftoff_ms: liftoff, ..Default::default() });
+                all.len() - 1
+            });
+            let f = &mut all[i];
+            f.onboard_file = Some(file.clone());
+            (f.max_alt, f.max_v, f.max_g) = (status.max_alt, status.max_vel, status.max_acc / 9.80665);
+            f.duration_s = v.flight_time().unwrap_or(f.duration_s);
+            if v.events.iter().any(|e| e.code == "Landed") {
+                f.outcome = "landed".into();
+            }
+            if let Some(p) = v.last_fix.map(|f| (f.0, f.1)) {
+                f.landing = Some(p);
+                f.landing_dist = st.site.map(|s| geo::dist_bearing((s.lat, s.lon), p).0);
+            }
+        }
+        self.save_flights();
+        Ok(file)
+    }
+
+    fn on_log_data(&self, b: &[u8]) {
+        let done = {
+            let mut o = self.onboard.lock().unwrap();
+            let Some(d) = &mut o.download else { return };
+            d.on_data(b);
+            d.done().then(|| o.download.take()).flatten()
+        };
+        if let Some(d) = done {
+            match self.onboard_save(&d) {
+                Ok(f) => self.emit(json!({"type": "notice", "key": "onboard", "names": [f]})),
+                Err(e) => self.error(e),
+            }
+            self.emit(self.onboard_view());
+        } else {
+            self.onboard_pump();
+        }
+    }
+
     fn close_flight(&self, outcome: &str) {
         if self.link.replay().is_some() {
             return;
@@ -281,6 +404,8 @@ impl Shared {
                 outcome: outcome.into(),
                 log_file: self.link.log_file(),
                 notes: String::new(),
+                onboard_file: None,
+                liftoff_ms: v.liftoff_ms.unwrap_or(0),
             }
         };
         {
@@ -340,7 +465,7 @@ fn on_news(s: &Arc<Shared>, n: state::News) {
             }
         }
         Ack { pad, ack, cmd, reason } => {
-            if s.link.on_ack(pad, &ack).is_some() && cmd != "Ping" {
+            if s.link.on_ack(pad, &ack).is_some() && cmd != "Ping" && (cmd != "LogRead" || ack.result != AckResult::Ok as u8) {
                 let result = AckResult::from_u8(ack.result).map_or("Unknown", AckResult::name);
                 tracing::info!("{cmd}: {result} {}", if reason == "None" { "" } else { &reason });
                 s.emit(json!({"type": "ack", "cmd": cmd, "result": result, "reason": reason}));
@@ -362,6 +487,19 @@ fn on_news(s: &Arc<Shared>, n: state::News) {
                 let _ = s.link.command(boitata_core::msg::Cmd::ParamList, &[]);
             }
         }
+        LogInfo(i) => {
+            let mut o = s.onboard.lock().unwrap();
+            // Memória apagada ou outro voo: o que se baixava já não é o que está lá.
+            if o.download.as_ref().is_some_and(|d| !i.flights.contains(&d.flight)) {
+                o.download = None;
+            }
+            if o.info.as_ref() != Some(&i) {
+                o.info = Some(i);
+                drop(o);
+                s.emit(s.onboard_view());
+            }
+        }
+        LogData(b) => s.on_log_data(&b),
         // O cálculo das passagens leva uns instantes: fora da linha do rádio.
         Orbit => {
             let s = s.clone();
@@ -395,6 +533,12 @@ async fn periodic(shared: Arc<Shared>) {
             shared.with_launch(|l, cfg, c, now| ((), l.tick(cfg, c, now)));
             if tick.is_multiple_of(10) && shared.launch.lock().unwrap().wants_ping(now) {
                 shared.link.ping_pad();
+            }
+        }
+        if shared.onboard.lock().unwrap().download.is_some() {
+            shared.onboard_pump();
+            if tick.is_multiple_of(5) {
+                shared.emit(shared.onboard_view());
             }
         }
         if tick.is_multiple_of(10) {
@@ -496,7 +640,7 @@ async fn client(shared: Arc<Shared>, stream: tokio::net::TcpStream, url: String,
         ]
     };
     let station = shared.station.lock().unwrap().view();
-    let rest = [station, shared.params_view(), shared.flights_view(), shared.plan_view(), shared.orbit_view(), shared.launch_view()];
+    let rest = [station, shared.params_view(), shared.flights_view(), shared.onboard_view(), shared.plan_view(), shared.orbit_view(), shared.launch_view()];
     for m in first.into_iter().chain(rest) {
         sink.send(WsMsg::text(m.to_string())).await?;
     }
@@ -590,6 +734,7 @@ async fn main() -> anyhow::Result<()> {
         plan: Mutex::new(None),
         plan_seq: AtomicU64::new(0),
         tracked: Mutex::default(),
+        onboard: Mutex::default(),
         aim: rotator::Aim::default(),
         tx: broadcast::channel(1024).0,
         clients: AtomicUsize::new(0),

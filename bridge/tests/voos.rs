@@ -3,9 +3,9 @@
 
 use boitata_bridge::planner::Site;
 use boitata_bridge::profile::presets;
-use boitata_bridge::simulator::{flight_computer, Config, Fail, Sim};
+use boitata_bridge::simulator::{Board, Config, Fail, Sim};
 use boitata_core::auth::DEFAULT_KEY;
-use boitata_core::fc::{FlightComputer, TxQueue};
+use boitata_core::fc::TxQueue;
 use boitata_core::frame::Packet;
 use boitata_core::msg::{self, Ack, Cmd, Command, Event, EventCode, State, TC_VEHICLE};
 use boitata_core::params::Params;
@@ -14,7 +14,8 @@ const SITE: Site = Site { lat: -2.3733, lon: -44.3964, elev: 40.0 };
 
 struct Voo {
     sim: Sim,
-    fc: FlightComputer,
+    placa: Board,
+    sessao: u32,
     tx: TxQueue,
     counter: u32,
     eventos: Vec<(EventCode, f64, f64)>,
@@ -28,8 +29,9 @@ impl Voo {
     fn new(preset: &str, fail: &[Fail]) -> Voo {
         let p = presets().into_iter().find(|p| p.0 == preset).unwrap().1;
         let cfg = Config { site: SITE, wind: (90.0, 4.0), rail: (4.0, 90.0), fail: fail.to_vec(), no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5 };
-        let fc = flight_computer(&p, DEFAULT_KEY, 1);
-        let mut v = Voo { sim: Sim::new(cfg, p).unwrap(), fc, tx: TxQueue::new(), counter: 0, eventos: vec![], vistos: vec![], apogeu: 0.0, pouso_v: 0.0 };
+        let placa = Board::new(&p, DEFAULT_KEY, 1);
+        let sessao = placa.fc.status().session;
+        let mut v = Voo { sim: Sim::new(cfg, p).unwrap(), placa, sessao, tx: TxQueue::new(), counter: 0, eventos: vec![], vistos: vec![], apogeu: 0.0, pouso_v: 0.0 };
         v.run(5.0, |_| false);
         v
     }
@@ -38,7 +40,7 @@ impl Voo {
         self.counter += 1;
         let c = Command { cmd: c as u8, counter: self.counter, args: args.try_into().unwrap() };
         let mut tx = TxQueue::new();
-        self.fc.command(&Packet::new(true, TC_VEHICLE, 0, &c.encode(&DEFAULT_KEY, TC_VEHICLE, 1)).unwrap(), &mut tx);
+        self.placa.fc.command(&Packet::new(true, TC_VEHICLE, 0, &c.encode(&DEFAULT_KEY, TC_VEHICLE, self.sessao)).unwrap(), &mut tx);
         let a = Ack::decode(&tx.pop_front().expect("confirmação").payload).unwrap();
         (a.result, a.reason)
     }
@@ -46,9 +48,7 @@ impl Voo {
     fn run(&mut self, limite: f64, fim: impl Fn(&Voo) -> bool) {
         let t0 = self.sim.t();
         while self.sim.t() - t0 < limite && !fim(self) {
-            let s = self.sim.step(0.01);
-            let out = self.fc.step(&s, &mut self.tx);
-            self.sim.feedback(&self.fc, out);
+            self.placa.step(&mut self.sim, 0.01, &mut self.tx);
             let (h, v) = self.sim.truth();
             self.apogeu = self.apogeu.max(h);
             if h > 1.0 {
@@ -68,7 +68,7 @@ impl Voo {
 
     fn voar(mut self) -> Voo {
         assert_eq!(self.cmd(Cmd::Arm, &[]), (0, 0), "não armou");
-        self.run(14_000.0, |v| v.fc.state == State::Landed);
+        self.run(14_000.0, |v| v.placa.fc.state == State::Landed);
         self
     }
 
@@ -89,7 +89,7 @@ fn foguetes_de_um_estagio() {
         let (_, h) = v.evento(Apogee).unwrap();
         println!("{id}: apogeu {:.0} m, detectado em {h:.0} m, pouso a {:.1} m/s", v.apogeu, v.pouso_v);
         assert!(v.apogeu - h < 15.0, "{id}: apogeu {:.0} m, detectado em {h:.0} m", v.apogeu);
-        assert!((v.fc.max_alt as f64 - v.apogeu).abs() < v.apogeu * 0.02 + 5.0, "{id}: máximo estimado {} e real {}", v.fc.max_alt, v.apogeu);
+        assert!((v.placa.fc.max_alt as f64 - v.apogeu).abs() < v.apogeu * 0.02 + 5.0, "{id}: máximo estimado {} e real {}", v.placa.fc.max_alt, v.apogeu);
         let alvo = v.sim_main_alt();
         let (_, hm) = v.evento(MainCmd).unwrap();
         assert!((hm - alvo).abs() < 25.0, "{id}: principal a {hm:.0} m em vez de {alvo:.0}");
@@ -99,7 +99,7 @@ fn foguetes_de_um_estagio() {
 
 impl Voo {
     fn sim_main_alt(&self) -> f64 {
-        self.fc.params.get(Params::index("MAIN_ALT").unwrap()) as f64
+        self.placa.fc.params.get(Params::index("MAIN_ALT").unwrap()) as f64
     }
 }
 
@@ -130,7 +130,7 @@ fn piloto_que_nao_abre_ainda_tem_o_principal() {
 fn sem_barometro_nao_arma() {
     let mut v = Voo::new("alta_potencia", &[Fail::Baro]);
     assert_eq!(v.cmd(Cmd::Arm, &[]), (1, msg::Reason::NoSensors as u8));
-    assert_eq!(v.fc.state, State::Ground);
+    assert_eq!(v.placa.fc.state, State::Ground);
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn sem_gps_voa_pelo_barometro() {
 #[test]
 fn temporizador_de_reserva() {
     let mut v = Voo::new("alta_potencia", &[]);
-    v.fc.params.set(Params::index("APOGEE_TMR").unwrap(), 10.0);
+    v.placa.fc.params.set(Params::index("APOGEE_TMR").unwrap(), 10.0);
     let v = v.voar();
     let (t0, _) = v.evento(EventCode::Liftoff).unwrap();
     let (t, _) = v.evento(EventCode::BackupTimer).unwrap();
@@ -156,13 +156,13 @@ fn abrir_a_mao_so_em_voo() {
     assert_eq!(v.cmd(Cmd::Deploy, &[0]), (1, Reason::StillOnGround as u8));
     assert_eq!(v.cmd(Cmd::Arm, &[]), (0, 0));
     assert_eq!(v.cmd(Cmd::Deploy, &[1]), (1, Reason::StillOnGround as u8));
-    v.run(60.0, |v| v.fc.state == State::Boost);
+    v.run(60.0, |v| v.placa.fc.state == State::Boost);
     v.run(0.5, |_| false);
     assert_eq!(v.cmd(Cmd::Deploy, &[0]), (1, Reason::BadState as u8), "não pode abrir com o motor queimando");
-    v.run(60.0, |v| v.fc.state == State::Coast);
+    v.run(60.0, |v| v.placa.fc.state == State::Coast);
     assert_eq!(v.cmd(Cmd::Deploy, &[7]), (2, 0));
     assert_eq!(v.cmd(Cmd::Deploy, &[0]), (0, 0));
-    assert_eq!(v.fc.state, State::Drogue);
+    assert_eq!(v.placa.fc.state, State::Drogue);
     // Parâmetros e desarme não valem em voo.
     let mut arg = vec![0u8];
     arg.extend(2f32.to_be_bytes());
@@ -178,10 +178,10 @@ fn desarmado_nao_vira_voo() {
     for i in 0..500u32 {
         s.t_ms += 10;
         s.acc = Some(if i % 60 < 30 { [60.0, 10.0, 5.0] } else { [2.0, 9.0, 1.0] });
-        let o = v.fc.step(&s, &mut v.tx);
+        let o = v.placa.fc.step(&s, &mut v.tx);
         assert_eq!(o.deploy, [false; 2]);
     }
-    assert_eq!(v.fc.state, State::Ground);
+    assert_eq!(v.placa.fc.state, State::Ground);
 }
 
 #[test]
@@ -190,14 +190,14 @@ fn balao_estouro_e_corte() {
     let v = Voo::new("balao", &[]).voar();
     assert_eq!(v.codigos(), [Boot, Armed, Liftoff, Burst, Landed]);
     assert!((v.apogeu - 30_000.0).abs() < 100.0, "{}", v.apogeu);
-    assert!((v.fc.max_alt as f64 - v.apogeu).abs() < 600.0, "{}", v.fc.max_alt);
+    assert!((v.placa.fc.max_alt as f64 - v.apogeu).abs() < 600.0, "{}", v.placa.fc.max_alt);
 
     let mut v = Voo::new("balao", &[]);
     assert_eq!(v.cmd(Cmd::Cutdown, &[]).0, 1, "corte no chão");
     v.cmd(Cmd::Arm, &[]);
     v.run(2000.0, |v| v.sim.truth().0 > 3000.0);
     assert_eq!(v.cmd(Cmd::Cutdown, &[]), (0, 0));
-    v.run(5000.0, |v| v.fc.state == State::Landed);
+    v.run(5000.0, |v| v.placa.fc.state == State::Landed);
     assert!(v.apogeu < 3100.0, "{}", v.apogeu);
     assert!(v.codigos().contains(&Cutdown));
 }
@@ -205,12 +205,41 @@ fn balao_estouro_e_corte() {
 #[test]
 fn nave_para_o_giro_e_obedece_os_modos() {
     let mut v = Voo::new("nave", &[]);
-    assert_eq!(v.fc.state, State::Detumble);
-    v.run(300.0, |v| v.fc.state == State::Nominal);
-    assert_eq!(v.fc.state, State::Nominal);
+    assert_eq!(v.placa.fc.state, State::Detumble);
+    v.run(300.0, |v| v.placa.fc.state == State::Nominal);
+    assert_eq!(v.placa.fc.state, State::Nominal);
     assert_eq!(v.cmd(Cmd::Arm, &[]), (1, msg::Reason::WrongVehicle as u8));
     assert_eq!(v.cmd(Cmd::SetMode, &[State::Science as u8]), (0, 0));
     assert_eq!(v.cmd(Cmd::SetMode, &[State::Main as u8]), (2, 0));
     v.run(1.0, |_| false);
-    assert_eq!(v.fc.state, State::Science);
+    assert_eq!(v.placa.fc.state, State::Science);
+}
+
+#[test]
+fn reinicio_em_voo_ainda_recupera() {
+    for id in ["modelo", "alta_potencia", "universitario", "sondagem", "balao"] {
+        let v = Voo::new(id, &[Fail::Reset]).voar();
+        let c = v.codigos();
+        assert!(c.contains(&EventCode::Resumed), "{id}: {c:?}");
+        assert_eq!(c.iter().filter(|e| **e == EventCode::Boot).count(), 1, "{id}: {c:?}");
+        assert!(v.pouso_v < 9.0, "{id}: pousou a {:.1} m/s, {c:?}", v.pouso_v);
+        assert!((v.placa.fc.max_alt as f64 - v.apogeu).abs() < v.apogeu * 0.02 + 15.0, "{id}: máximo estimado {} e real {}", v.placa.fc.max_alt, v.apogeu);
+    }
+}
+
+#[test]
+fn gravacao_de_bordo_tem_o_voo_inteiro() {
+    for (id, fail) in [("modelo", vec![]), ("alta_potencia", vec![Fail::Radio]), ("alta_potencia", vec![Fail::Reset]), ("universitario", vec![]), ("sondagem", vec![]), ("balao", vec![])] {
+        let mut v = Voo::new(id, &fail).voar();
+        // O fechamento vem uns segundos depois do pouso.
+        v.run(10.0, |_| false);
+        let voos = v.placa.recorded();
+        assert_eq!(voos.len(), 1, "{id}");
+        let eventos: Vec<_> = voos[0].iter().filter(|p| p.apid & 0xFF == msg::id::EVENT).map(|p| EventCode::from_u8(Event::decode(&p.payload).unwrap().code).unwrap()).collect();
+        let esperado: Vec<_> = v.codigos().into_iter().filter(|e| !matches!(e, EventCode::Boot | EventCode::Armed)).collect();
+        let gravado: Vec<_> = eventos.iter().copied().filter(|e| !matches!(e, EventCode::Boot | EventCode::Armed)).collect();
+        assert_eq!(gravado, esperado, "{id}");
+        println!("{id} {fail:?}: {} quadros, {:.0}% da memória", voos[0].len(), v.placa.memory_used() * 100.0);
+        assert!(v.placa.memory_used() < 0.9, "{id}: {:.0}% da memória", v.placa.memory_used() * 100.0);
+    }
 }

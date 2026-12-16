@@ -4,12 +4,14 @@
 //! Não há guiamento: a Boitatá só observa a trajetória e cuida da recuperação.
 
 use crate::auth::{Guard, Key, Verdict, DEFAULT_KEY};
-use crate::estimator::{Estimator, Meas};
+use crate::estimator::{pressure_altitude, Estimator, Meas};
 use crate::frame::Packet;
 use crate::msg::{self, deploy, flag, id, Ack, AckResult, Class, Cmd, Command, Env, Event, EventCode, Nav, Orbit, Param, Reason, Space, State, Status};
 use crate::params::{self, Params};
+use crate::resume::{self, Snapshot};
 use crate::G0;
 use heapless::{Deque, Vec};
+use libm::fabsf;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Gps {
@@ -104,6 +106,33 @@ pub struct FlightComputer {
     next_param: u32,
     out: Outputs,
     started: bool,
+    /// Somado ao relógio da placa: um voo retomado continua no tempo em que estava.
+    clock: u32,
+    waking: Option<Waking>,
+    /// Quantas vezes este voo já foi retomado.
+    pub resumes: u8,
+    log_seq: u16,
+    next_log: [u32; 3],
+    /// O que vai para a gravação de bordo: quem chama esvazia a cada passo.
+    pub journal: Deque<Packet, 8>,
+    /// Pedido sobre a gravação de bordo, para quem cuida da memória.
+    pub log_cmd: Option<LogCmd>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LogCmd {
+    Read { first: u16, count: u8 },
+    Erase,
+}
+
+/// Ligou com uma foto de voo na memória e ainda não sabe se ela vale.
+#[derive(Clone, Copy)]
+struct Waking {
+    snap: Snapshot,
+    warm: bool,
+    since: u32,
+    /// Primeira leitura da janela: instante e altura.
+    from: Option<(u32, f32)>,
 }
 
 /// Cada evento é transmitido este número de vezes: pode ser a única notícia do apogeu.
@@ -151,7 +180,54 @@ impl FlightComputer {
             next_param: 0,
             out: Outputs::default(),
             started: false,
+            clock: 0,
+            waking: None,
+            resumes: 0,
+            log_seq: 0,
+            next_log: [0; 3],
+            journal: Deque::new(),
+            log_cmd: None,
         }
+    }
+
+    /// Entrega a foto achada ao ligar, antes do primeiro passo. `warm`: a alimentação não chegou a
+    /// faltar, então a foto é deste voo; serve quando não há barômetro para confirmar.
+    pub fn wake(&mut self, snap: Snapshot, warm: bool) {
+        if snap.class == self.class {
+            self.clock = snap.t_ms.wrapping_add(resume::BOOT_MS);
+            self.waking = Some(Waking { snap, warm, since: 0, from: None });
+        }
+    }
+
+    /// O que guardar para o caso de reiniciar agora. `None`: nada, e a foto anterior pode ser
+    /// apagada. Enquanto a dúvida da partida não se resolve, devolve a própria foto.
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        if let Some(w) = self.waking {
+            return Some(w.snap);
+        }
+        if !resume::survives(self.state) {
+            return None;
+        }
+        let (p0, gps_alt0) = self.est.reference();
+        Some(Snapshot {
+            class: self.class,
+            state: self.state,
+            stage: self.stage,
+            commanded: self.commanded,
+            confirmed: self.confirmed,
+            resumes: self.resumes,
+            event_n: self.event_n,
+            t_ms: self.s.t_ms,
+            t_liftoff: self.t_liftoff,
+            t_apogee: self.t_apogee,
+            p0,
+            gps_alt0,
+            h: self.est.h,
+            v: self.est.v,
+            max_alt: self.max_alt,
+            max_vel: self.max_vel,
+            max_acc: self.max_acc,
+        })
     }
 
     pub fn alt(&self) -> f32 {
@@ -159,6 +235,10 @@ impl FlightComputer {
     }
     pub fn vz(&self) -> f32 {
         self.est.v
+    }
+    /// Relógio de bordo, ms; continua o do voo depois de uma retomada.
+    pub fn now(&self) -> u32 {
+        self.s.t_ms
     }
 
     fn on_ground(&self) -> bool {
@@ -175,6 +255,7 @@ impl FlightComputer {
             self.pending.remove(0);
         }
         let _ = self.pending.push((e, EVENT_REPEAT, self.s.t_ms));
+        self.log(id::EVENT, &e.encode());
     }
 
     fn enter(&mut self, st: State) {
@@ -186,11 +267,20 @@ impl FlightComputer {
 
     /// Um passo, com os sensores de agora. Chamar entre 50 e 1000 Hz.
     pub fn step(&mut self, s: &Sensors, tx: &mut TxQueue) -> Outputs {
-        let dt_ms = if self.started { s.t_ms.wrapping_sub(self.s.t_ms).min(1000) } else { 0 };
-        self.s = *s;
+        let t = s.t_ms.wrapping_add(self.clock);
+        let dt_ms = if self.started { t.wrapping_sub(self.s.t_ms).min(1000) } else { 0 };
+        self.s = Sensors { t_ms: t, ..*s };
         if let Some(g) = s.gps {
             self.gps = Some(g);
-            self.gps_at = s.t_ms;
+            self.gps_at = t;
+        }
+        if let Some(w) = self.waking {
+            if !self.wake_up(w) {
+                // Ainda na dúvida: nada de saídas, e a estação vê que ele está ligando.
+                self.telemetry(tx);
+                return Outputs::default();
+            }
+            self.waking = None;
         }
         if !self.started {
             self.started = true;
@@ -214,9 +304,91 @@ impl FlightComputer {
         }
         self.battery();
         self.telemetry(tx);
+        self.write_journal();
         self.out.buzzer = self.buzzer;
         self.out.payload = self.payload;
         self.out
+    }
+
+    /// Confere a foto contra o barômetro. `true` quando decidiu, retomando ou não.
+    fn wake_up(&mut self, mut w: Waking) -> bool {
+        let t = self.s.t_ms;
+        if w.since == 0 {
+            w.since = t;
+        }
+        let waited = t.wrapping_sub(w.since);
+        let speed = match (self.s.pressure, w.from) {
+            (Some(p), None) => {
+                w.from = Some((t, pressure_altitude(p, w.snap.p0)));
+                None
+            }
+            (Some(p), Some((t0, h0))) if t.wrapping_sub(t0) >= resume::WINDOW_MS => {
+                let h = pressure_altitude(p, w.snap.p0);
+                w.from = Some((t, h));
+                Some((h, (h - h0) * 1000.0 / t.wrapping_sub(t0) as f32))
+            }
+            _ => None,
+        };
+        self.waking = Some(w);
+        if let Some((h, v)) = speed {
+            // Armado, só uma subida conta: descer a rampa no colo não é voo.
+            let flying = if w.snap.state == State::Armed { v > 5.0 } else { fabsf(v) > resume::MOVING };
+            if flying {
+                self.resume(&w.snap, h, v);
+                return true;
+            }
+        }
+        // Sem barômetro, vale a palavra da foto se a energia não faltou.
+        if w.from.is_none() && w.warm && waited >= resume::WINDOW_MS && w.snap.state != State::Armed {
+            self.resume(&w.snap, w.snap.h, w.snap.v);
+            return true;
+        }
+        if waited >= resume::GIVE_UP_MS {
+            self.clock = 0;
+            self.s.t_ms = t.wrapping_sub(w.snap.t_ms.wrapping_add(resume::BOOT_MS));
+            // O relógio voltou: sem isto a telemetria só sairia quando ele alcançasse a foto.
+            (self.next_nav, self.next_status, self.next_env, self.next_orbit) = (0, 0, 0, 0);
+            return true;
+        }
+        false
+    }
+
+    fn resume(&mut self, s: &Snapshot, h: f32, v: f32) {
+        let t = self.s.t_ms;
+        self.started = true;
+        self.stage = s.stage;
+        self.commanded = s.commanded;
+        self.confirmed = s.confirmed;
+        self.resumes = s.resumes.saturating_add(1);
+        self.event_n = s.event_n;
+        self.t_liftoff = s.t_liftoff;
+        self.t_apogee = s.t_apogee;
+        (self.max_alt, self.max_vel, self.max_acc) = (s.max_alt, s.max_vel, s.max_acc);
+        self.land_ref = (t, h);
+        self.est.resume(s.p0, s.gps_alt0, h, v);
+        let state = if s.state != State::Armed {
+            s.state
+        } else {
+            self.t_liftoff = t;
+            self.max_alt = 0.0;
+            if self.class == Class::Probe { State::Ascent } else { State::Boost }
+        };
+        self.enter(state);
+        self.event(EventCode::Resumed, state as u8);
+        if s.state == State::Armed {
+            self.event(EventCode::Liftoff, 1);
+        }
+        // O reinício pode ter cortado o pulso no meio: repete a saída que devia ter aberto o
+        // paraquedas desta fase. Já confirmada, ou depois de várias quedas seguidas, não.
+        let ch = match state {
+            // Na sonda, a saída 0 corta a linha do balão.
+            State::Drogue | State::Ascent => Some(0),
+            State::Main => Some(1),
+            _ => None,
+        };
+        if let Some(ch) = ch.filter(|c| s.commanded[*c] && !s.confirmed[*c] && s.resumes < resume::MAX_REPULSE) {
+            self.pulse[ch] = Some(t);
+        }
     }
 
     fn fresh_gps(&self) -> Option<Gps> {
@@ -589,6 +761,19 @@ impl FlightComputer {
                 self.set_mode(m);
                 Ok(())
             }
+            Cmd::LogRead | Cmd::LogErase => {
+                // Em voo o rádio é da telemetria, e apagar com o foguete armado tiraria a gravação.
+                if !matches!(self.state, State::Ground | State::Landed) && self.class != Class::Spacecraft {
+                    return Err(Reason::NotOnGround);
+                }
+                self.log_cmd = Some(if c.cmd == Cmd::LogErase as u8 {
+                    LogCmd::Erase
+                } else {
+                    let (first, count) = c.arg_blocks().ok_or(invalid)?;
+                    LogCmd::Read { first, count }
+                });
+                Ok(())
+            }
             Cmd::Payload => {
                 self.payload = c.arg_u8().ok_or(invalid)? == 1;
                 Ok(())
@@ -599,7 +784,8 @@ impl FlightComputer {
 
     // ---------- telemetria ----------
 
-    fn send(&mut self, tx: &mut TxQueue, id: u16, payload: &[u8]) {
+    /// Manda uma mensagem pronta: o que a placa lê da gravação de bordo.
+    pub fn send(&mut self, tx: &mut TxQueue, id: u16, payload: &[u8]) {
         self.seq = self.seq.wrapping_add(1) & 0x3FFF;
         if let Some(p) = Packet::new(false, msg::TM_VEHICLE | id, self.seq, payload) {
             if tx.is_full() {
@@ -671,6 +857,41 @@ impl FlightComputer {
             sats: g.sats,
             fix: if self.fresh_gps().is_some() { g.fix } else { 0 },
         }
+    }
+
+    fn log(&mut self, id: u16, payload: &[u8]) {
+        self.log_seq = self.log_seq.wrapping_add(1) & 0x3FFF;
+        if let Some(p) = Packet::new(false, msg::TM_VEHICLE | id, self.log_seq, payload) {
+            let _ = self.journal.push_back(p);
+        }
+    }
+
+    /// O mesmo conteúdo do rádio, mais denso onde o voo muda depressa.
+    fn write_journal(&mut self) {
+        let t = self.s.t_ms;
+        let (nav_ms, slow_ms) = match self.state {
+            State::Armed | State::Boost => (20, 1000),
+            // Primeiro minuto da subida livre; num voo de sondagem o resto é queda no vácuo.
+            State::Coast if t.wrapping_sub(self.t_state) < 60_000 => (20, 1000),
+            // Balão leva horas.
+            State::Ascent | State::Descent => (2000, 4000),
+            _ => (200, 1000),
+        };
+        let [mut nav, mut status, mut env] = self.next_log;
+        if due(&mut nav, t, nav_ms) {
+            let n = self.nav();
+            self.log(id::NAV, &n.encode());
+        }
+        if due(&mut status, t, slow_ms) {
+            let s = self.status();
+            self.log(id::STATUS, &s.encode());
+        }
+        if due(&mut env, t, slow_ms)
+            && let Some(e) = self.s.env
+        {
+            self.log(id::ENV, &Env { t_ms: t, ..e }.encode());
+        }
+        self.next_log = [nav, status, env];
     }
 
     fn telemetry(&mut self, tx: &mut TxQueue) {

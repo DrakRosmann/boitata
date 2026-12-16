@@ -51,6 +51,10 @@ pub enum Command {
     },
     FlightNote { n: u32, text: String },
     FlightDelete { n: u32 },
+    /// Baixa da memória do veículo o voo de número `n` de lá.
+    OnboardFetch { n: u16 },
+    OnboardCancel,
+    OnboardErase,
 }
 
 pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
@@ -60,8 +64,8 @@ pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
             if matches!(cmd, Cmd::PadArm | Cmd::PadFire) {
                 return Err("a caixa de ignição só é acionada pela contagem".into());
             }
-            if matches!(cmd, Cmd::ParamSet) {
-                return Err("use param_set".into());
+            if matches!(cmd, Cmd::ParamSet | Cmd::LogRead | Cmd::LogErase) {
+                return Err("esse comando tem um pedido próprio na ponte".into());
             }
             let arg = match cmd {
                 Cmd::Deploy | Cmd::Buzzer | Cmd::SetMode | Cmd::Payload | Cmd::PadSiren => vec![arg.ok_or("falta o argumento do comando")?],
@@ -176,6 +180,18 @@ pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
             }
             s.save_flights();
             Ok(())
+        }
+        Command::OnboardFetch { n } => s.onboard_fetch(n),
+        Command::OnboardCancel => {
+            s.onboard.lock().unwrap().download = None;
+            s.emit(s.onboard_view());
+            Ok(())
+        }
+        Command::OnboardErase => {
+            if s.onboard.lock().unwrap().download.is_some() {
+                return Err("espere a gravação terminar de baixar antes de apagar".into());
+            }
+            s.link.command(Cmd::LogErase, &[])
         }
         Command::FlightDelete { n } => {
             s.flights.lock().unwrap().retain(|f| f.n != n);

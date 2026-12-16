@@ -2,6 +2,7 @@
 
 pub mod geo;
 pub mod motor;
+pub mod onboard;
 pub mod orbit;
 pub mod physics;
 pub mod planner;
@@ -10,6 +11,9 @@ pub mod simulator;
 pub mod transport;
 
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Cabeçalho do arquivo de voo; depois, registros `µs u64, sentido u8, tamanho u16, bytes`.
+pub const BVOO_MAGIC: &[u8; 9] = b"BOITATA1\n";
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64

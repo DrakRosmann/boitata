@@ -22,6 +22,8 @@ pub mod id {
     pub const SPACE: u16 = 7;
     pub const ORBIT: u16 = 8;
     pub const PAD: u16 = 9;
+    pub const LOG_INFO: u16 = 10;
+    pub const LOG_DATA: u16 = 11;
 }
 
 macro_rules! code_enum {
@@ -108,6 +110,8 @@ code_enum! {
         BackupTimer = 18,
         ManualDeploy = 19,
         SafeMode = 20,
+        /// Reiniciou em voo e continuou de onde estava (arg: fase retomada).
+        Resumed = 21,
     }
 }
 
@@ -128,6 +132,10 @@ code_enum! {
         Cutdown = 10,
         SetMode = 11,
         Payload = 12,
+        /// Pede blocos da gravação de bordo (args: primeiro u16, quantos u8).
+        LogRead = 13,
+        /// Apaga a gravação de bordo.
+        LogErase = 14,
         PadArm = 32,
         PadDisarm = 33,
         PadFire = 34,
@@ -394,6 +402,43 @@ message! {
     }
 }
 
+/// Um voo na memória de bordo, em blocos de `log::BLOCK` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LogFlight {
+    pub n: u16,
+    pub first: u16,
+    pub blocks: u16,
+}
+pub const MAX_LOG_FLIGHTS: usize = 16;
+
+/// O que há na memória de bordo.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct LogInfo {
+    pub total: u16,
+    pub used: u16,
+    /// Gravando agora.
+    pub active: bool,
+    pub flights: Vec<LogFlight, MAX_LOG_FLIGHTS>,
+}
+
+impl LogInfo {
+    pub fn encode(&self) -> Buf {
+        let mut w = W::default().u16(self.total).u16(self.used).u8(self.active as u8);
+        for f in &self.flights {
+            w = w.u16(f.n).u16(f.first).u16(f.blocks);
+        }
+        w.0
+    }
+    pub fn decode(b: &[u8]) -> Option<LogInfo> {
+        let mut r = R(b);
+        let mut i = LogInfo { total: r.u16()?, used: r.u16()?, active: r.u8()? != 0, flights: Vec::new() };
+        while let (Some(n), Some(first), Some(blocks)) = (r.u16(), r.u16(), r.u16()) {
+            i.flights.push(LogFlight { n, first, blocks }).ok()?;
+        }
+        Some(i)
+    }
+}
+
 // ---------- telecomando ----------
 
 /// Telecomando: `cmd u8, contador u32, args…, assinatura 8 bytes`.
@@ -423,6 +468,11 @@ impl Command {
     }
     pub fn arg_u8(&self) -> Option<u8> {
         self.args.first().copied()
+    }
+    /// Argumentos do `LogRead`: primeiro bloco e quantos.
+    pub fn arg_blocks(&self) -> Option<(u16, u8)> {
+        let mut r = R(&self.args);
+        Some((r.u16()?, r.u8()?))
     }
     /// Argumentos do `ParamSet`: índice e valor.
     pub fn arg_param(&self) -> Option<(u8, f32)> {

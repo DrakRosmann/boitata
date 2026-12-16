@@ -142,6 +142,10 @@ pub struct Flight {
     /// "landed" ou "lost" (o sinal sumiu antes do pouso).
     pub outcome: String,
     pub log_file: Option<String>,
+    /// Gravação baixada da memória do veículo.
+    pub onboard_file: Option<String>,
+    /// Decolagem no relógio de bordo, ms: reconhece este voo na memória do veículo.
+    pub liftoff_ms: u32,
     pub notes: String,
 }
 

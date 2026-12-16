@@ -10,9 +10,11 @@ pub mod estimator;
 pub mod drivers;
 pub mod fc;
 pub mod frame;
+pub mod log;
 pub mod msg;
 pub mod pad;
 pub mod params;
+pub mod resume;
 pub mod store;
 
 pub const G0: f32 = 9.80665;

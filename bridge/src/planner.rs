@@ -1,7 +1,7 @@
 //! Planejador: voo previsto, dispersão do pouso (Monte Carlo) e alertas.
 
-use crate::geo::{dist_bearing, offset};
-use crate::physics::{air, norm, terminal, wind_at, Canopy, Flight, Rail, WindLayer, G0};
+use crate::geo::{dist_bearing, offset, R_EARTH};
+use crate::physics::{add, air, mach_factor, norm, scale, sub, terminal, wind_at, Canopy, Flight, Rail, WindLayer, G0, V3};
 use crate::profile::{Kind, Profile};
 use crate::Rng;
 use serde::{Deserialize, Serialize};
@@ -71,7 +71,26 @@ pub struct Plan {
     pub r95: f64,
     /// Maior distância da rampa a que um pouso chegou.
     pub max_range: f64,
+    /// Só foguete: o mesmo voo se nenhum paraquedas abrir.
+    pub ballistic: Option<Ballistic>,
     pub warnings: Vec<Warning>,
+}
+
+/// Queda sem paraquedas: até onde o foguete chega de ponta, e com que força.
+#[derive(Clone, Debug, Serialize)]
+pub struct Ballistic {
+    pub impact: (f64, f64),
+    pub dist: f64,
+    pub bearing: f64,
+    pub flight_s: f64,
+    /// Velocidade, m/s, massa, kg, e energia no chão, kJ.
+    pub v: f64,
+    pub mass: f64,
+    pub energy_kj: f64,
+    pub points: Vec<(f64, f64)>,
+    pub center: (f64, f64),
+    pub r95: f64,
+    pub max_range: f64,
 }
 
 struct Run {
@@ -95,7 +114,7 @@ fn empty(site: Site) -> Plan {
     Plan {
         apogee: 0.0, t_apogee: 0.0, max_v: 0.0, max_mach: 0.0, max_q: 0.0, max_g: 0.0, rail_speed: 0.0, twr: 0.0, flight_s: 0.0, touchdown_v: 0.0,
         mass: 0.0, impulse: 0.0, motor_class: String::new(), landing: here, landing_dist: 0.0, landing_bearing: 0.0, events: vec![], track: vec![],
-        points: vec![], center: here, r50: 0.0, r95: 0.0, max_range: 0.0, warnings: vec![],
+        points: vec![], center: here, r50: 0.0, r95: 0.0, max_range: 0.0, ballistic: None, warnings: vec![],
     }
 }
 
@@ -103,7 +122,7 @@ fn spread_wind(wind: &[WindLayer], s: &Spread) -> Vec<WindLayer> {
     wind.iter().map(|l| WindLayer { speed: l.speed * s.wind_k, from: l.from + s.wind_rot, ..*l }).collect()
 }
 
-fn fly_rocket(p: &Profile, site: Site, rail: Rail, wind: &[WindLayer], s: &Spread, detail: bool) -> Run {
+fn fly_rocket(p: &Profile, site: Site, rail: Rail, wind: &[WindLayer], s: &Spread, detail: bool, chutes: bool) -> Run {
     let mut plan = empty(site);
     let w = spread_wind(wind, s);
     // Erro de apontamento em duas direções, somado à inclinação da rampa.
@@ -165,7 +184,7 @@ fn fly_rocket(p: &Profile, site: Site, rail: Rail, wind: &[WindLayer], s: &Sprea
             && !f.landed
         {
             let r = &p.recovery;
-            if f.canopy == Canopy::None && f.t - ta >= r.drogue_delay && (r.drogue_alt <= 0.0 || f.pos[2] < r.drogue_alt) {
+            if chutes && f.canopy == Canopy::None && f.t - ta >= r.drogue_delay && (r.drogue_alt <= 0.0 || f.pos[2] < r.drogue_alt) {
                 f.canopy = Canopy::Drogue;
                 event(&mut plan, &f, "DrogueCmd");
             } else if f.canopy == Canopy::Drogue && f.pos[2] < r.main_alt {
@@ -183,6 +202,10 @@ fn fly_rocket(p: &Profile, site: Site, rail: Rail, wind: &[WindLayer], s: &Sprea
     event(&mut plan, &f, "Landed");
     plan.twr = twr_sum.0 / f64::max(twr_sum.1, 1.0);
     plan.flight_s = f.t;
+    if !chutes {
+        // Aqui interessa a massa que bate no chão.
+        plan.mass = f.mass();
+    }
     Run { plan, end: (f.pos[0], f.pos[1]) }
 }
 
@@ -225,12 +248,38 @@ fn fly_balloon(p: &Profile, site: Site, wind: &[WindLayer], s: &Spread, detail: 
     Run { plan, end: (e, n) }
 }
 
+struct Cloud {
+    center: (f64, f64),
+    r50: f64,
+    r95: f64,
+    max_range: f64,
+    points: Vec<(f64, f64)>,
+}
+
+/// Centro e raios de uma nuvem de pousos (leste, norte).
+fn cloud(site: Site, ends: Vec<(f64, f64)>) -> Option<Cloud> {
+    if ends.is_empty() {
+        return None;
+    }
+    let k = ends.len() as f64;
+    let c = ends.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0 / k, a.1 + p.1 / k));
+    let mut d: Vec<f64> = ends.iter().map(|p| (p.0 - c.0).hypot(p.1 - c.1)).collect();
+    d.sort_by(f64::total_cmp);
+    Some(Cloud {
+        center: offset(site.lat, site.lon, c.0, c.1),
+        r50: d[(d.len() - 1) / 2],
+        r95: d[(d.len() - 1) * 95 / 100],
+        max_range: ends.iter().map(|p| p.0.hypot(p.1)).fold(0.0, f64::max),
+        points: ends.iter().map(|p| offset(site.lat, site.lon, p.0, p.1)).collect(),
+    })
+}
+
 /// Voo nominal e, com `runs > 0`, a dispersão do pouso.
 pub fn plan(p: &Profile, site: Site, rail: Rail, wind: &[WindLayer], runs: usize) -> Result<Plan, String> {
     p.check()?;
     let fly = |s: &Spread, detail| match p.kind {
         Kind::Probe => fly_balloon(p, site, wind, s, detail),
-        _ => fly_rocket(p, site, rail, wind, s, detail),
+        _ => fly_rocket(p, site, rail, wind, s, detail, true),
     };
     if p.kind == Kind::Spacecraft {
         return Err("nave em órbita: use a aba Órbita".into());
@@ -251,28 +300,30 @@ pub fn plan(p: &Profile, site: Site, rail: Rail, wind: &[WindLayer], runs: usize
         plan.motor_class = p.rocket.stages.iter().map(|s| s.motor.letter()).collect::<Vec<_>>().join(" + ");
     }
 
-    let mut ends = Vec::with_capacity(runs);
     let mut rng = Rng::new(7);
-    for _ in 0..runs {
-        let s = Spread {
+    let spreads: Vec<Spread> = (0..runs)
+        .map(|_| Spread {
             thrust: (1.0 + 0.03 * rng.gauss()).clamp(0.85, 1.15),
             cd: (1.0 + 0.08 * rng.gauss()).clamp(0.7, 1.3),
             tilt: (0.8 * rng.gauss(), 0.8 * rng.gauss()),
             wind_k: (1.0 + 0.2 * rng.gauss()).max(0.0),
             wind_rot: 12.0 * rng.gauss(),
-        };
-        ends.push(fly(&s, false).end);
+        })
+        .collect();
+    if let Some(c) = cloud(site, spreads.iter().map(|s| fly(s, false).end).collect()) {
+        (plan.center, plan.r50, plan.r95, plan.max_range, plan.points) = (c.center, c.r50, c.r95, c.max_range, c.points);
     }
-    if !ends.is_empty() {
-        let k = ends.len() as f64;
-        let c = ends.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0 / k, a.1 + p.1 / k));
-        let mut d: Vec<f64> = ends.iter().map(|p| (p.0 - c.0).hypot(p.1 - c.1)).collect();
-        d.sort_by(f64::total_cmp);
-        plan.center = offset(site.lat, site.lon, c.0, c.1);
-        plan.r50 = d[(d.len() - 1) / 2];
-        plan.r95 = d[(d.len() - 1) * 95 / 100];
-        plan.max_range = ends.iter().map(|p| p.0.hypot(p.1)).fold(0.0, f64::max);
-        plan.points = ends.iter().map(|p| offset(site.lat, site.lon, p.0, p.1)).collect();
+    if p.kind == Kind::Rocket {
+        // O mesmo sorteio, de ponta até o chão.
+        let drop = |s: &Spread| fly_rocket(p, site, rail, wind, s, false, false);
+        let Run { plan: b, end } = drop(&NOMINAL);
+        let impact = offset(site.lat, site.lon, end.0, end.1);
+        let (dist, bearing) = dist_bearing((site.lat, site.lon), impact);
+        let c = cloud(site, spreads.iter().map(|s| drop(s).end).collect()).unwrap_or(Cloud { center: impact, r50: 0.0, r95: 0.0, max_range: dist, points: vec![] });
+        plan.ballistic = Some(Ballistic {
+            impact, dist, bearing, flight_s: b.flight_s, v: b.touchdown_v, mass: b.mass, energy_kj: 0.5 * b.mass * b.touchdown_v.powi(2) / 1000.0,
+            points: c.points, center: c.center, r95: c.r95, max_range: c.max_range,
+        });
     }
     plan.warnings = warnings(p, &plan, rail, wind);
     Ok(plan)
@@ -332,6 +383,26 @@ pub fn predict_landing(pos: (f64, f64), alt: f64, vz: f64, elev: f64, wind: &[Wi
         t += dt;
     }
     (offset(pos.0, pos.1, e, n), t)
+}
+
+/// Onde e quando bate no chão, e a que velocidade, se nada mais abrir nem acender: posição, altura
+/// sobre a rampa, velocidade (leste, norte, cima), massa e Cd·área do corpo.
+pub fn predict_impact(pos: (f64, f64), alt: f64, vel: V3, mass: f64, cda: f64, elev: f64, wind: &[WindLayer]) -> ((f64, f64), f64, f64) {
+    let (mut p, mut v, mut t) = ([0.0, 0.0, alt], vel, 0.0);
+    while p[2] > 0.0 && t < 7200.0 {
+        let dt = if p[2] > 30_000.0 { 0.2 } else { 0.05 };
+        let a = air(elev + p[2]);
+        let (wu, wv) = wind_at(wind, p[2]);
+        let rel = sub(v, [wu, wv, 0.0]);
+        let s = norm(rel);
+        let k = 0.5 * a.rho * cda * mach_factor(s / a.sound) * s / mass;
+        let g = G0 * (R_EARTH / (R_EARTH + elev + p[2])).powi(2);
+        let free = add(rel, [0.0, 0.0, -g * dt]);
+        v = add([wu, wv, 0.0], scale(free, 1.0 / (1.0 + k * dt)));
+        p = add(p, scale(v, dt));
+        t += dt;
+    }
+    (offset(pos.0, pos.1, p[0], p[1]), t, norm(v))
 }
 
 #[cfg(test)]
@@ -407,5 +478,44 @@ mod tests {
         let (land, _) = predict_landing((at.lat, at.lon), at.alt, vz, SITE.elev, &w, Some((p.recovery.main_alt, main_v)));
         let (d, _) = dist_bearing(land, r.landing);
         assert!(d < 60.0, "{d} m do pouso simulado");
+    }
+
+    #[test]
+    fn queda_sem_paraquedas() {
+        let p = preset("alta_potencia");
+        let calm = plan(&p, SITE, RAIL, &wind(2.0), 60).unwrap();
+        let b = calm.ballistic.as_ref().unwrap();
+        println!("{:.0} m a {:.0} m/s, {:.0} kJ; com paraquedas {:.0} m", b.dist, b.v, b.energy_kj, calm.landing_dist);
+        // De ponta, cai a uns Mach 0,5, muito antes do voo normal.
+        assert!((100.0..300.0).contains(&b.v) && b.flight_s < calm.flight_s / 2.0);
+        assert!((b.mass - 6.9).abs() < 0.3, "{} kg", b.mass);
+        assert!(b.r95 > 0.0 && b.points.len() == 60);
+        // O vento de leste quase não leva o dardo, mas leva o paraquedas para oeste.
+        let windy = plan(&p, SITE, RAIL, &wind(8.0), 0).unwrap();
+        let w = windy.ballistic.unwrap();
+        assert!(dist_bearing(w.impact, b.impact).0 < dist_bearing(windy.landing, calm.landing).0);
+        // Rampa mais inclinada, mais longe.
+        let t = plan(&p, SITE, Rail { tilt: 10.0, ..RAIL }, &wind(2.0), 0).unwrap();
+        assert!(t.ballistic.unwrap().dist > b.dist + 200.0);
+        assert!(plan(&preset("balao"), SITE, RAIL, &wind(5.0), 0).unwrap().ballistic.is_none());
+    }
+
+    #[test]
+    fn impacto_previsto_em_voo() {
+        // No apogeu, a previsão cai perto de onde o planejador diz que o dardo cai.
+        let p = preset("alta_potencia");
+        let w = wind(5.0);
+        let r = plan(&p, SITE, RAIL, &w, 0).unwrap();
+        let i = r.track.iter().position(|q| q.t > r.t_apogee).unwrap();
+        let (a, b) = (r.track[i - 2], r.track[i - 1]);
+        let (d, az) = dist_bearing((a.lat, a.lon), (b.lat, b.lon));
+        let k = d / (b.t - a.t);
+        let vel = [k * az.to_radians().sin(), k * az.to_radians().cos(), (b.alt - a.alt) / (b.t - a.t)];
+        let st = &p.rocket.stages[0];
+        let cda = st.cd * std::f64::consts::PI * st.diameter_m.powi(2) / 4.0;
+        let x = r.ballistic.unwrap();
+        let (hit, t, v) = predict_impact((b.lat, b.lon), b.alt, vel, x.mass, cda, SITE.elev, &w);
+        let (d, _) = dist_bearing(hit, x.impact);
+        assert!(d < 80.0 && (t + b.t - x.flight_s).abs() < 1.0 && (v - x.v).abs() < 5.0, "{d:.0} m, {t:.1} s, {v:.0} m/s");
     }
 }

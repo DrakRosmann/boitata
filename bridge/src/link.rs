@@ -1,7 +1,7 @@
 //! Ligação com o rádio: lê e monta quadros, grava o voo, repete gravações e envia telecomandos.
 
 use boitata_bridge::transport::Transport;
-use boitata_bridge::{file_stamp, now_ms};
+use boitata_bridge::{file_stamp, now_ms, BVOO_MAGIC};
 use boitata_core::auth::{key_from_phrase, Key};
 use boitata_core::frame::{Deframer, Item, Packet};
 use boitata_core::msg::{Ack, Cmd, Command, TC_PAD, TC_VEHICLE};
@@ -13,8 +13,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Cabeçalho do arquivo de voo; depois, registros `µs u64, sentido u8, tamanho u16, bytes`.
-const MAGIC: &[u8; 9] = b"BOITATA1\n";
 
 pub enum Source {
     Live { url: String, conn: Mutex<Option<Arc<Transport>>> },
@@ -44,7 +42,7 @@ struct Ctl {
 impl Player {
     pub fn open(path: &Path, speed: f64) -> anyhow::Result<Player> {
         let data = std::fs::read(path)?;
-        let mut b = data.strip_prefix(MAGIC.as_slice()).ok_or_else(|| anyhow::anyhow!("{} não é uma gravação da Boitatá", path.display()))?;
+        let mut b = data.strip_prefix(BVOO_MAGIC.as_slice()).ok_or_else(|| anyhow::anyhow!("{} não é uma gravação da Boitatá", path.display()))?;
         let mut records = vec![];
         let mut first = None;
         while b.len() >= 11 {
@@ -127,7 +125,7 @@ pub enum Input {
 
 pub struct Link {
     pub source: Source,
-    log_dir: Option<PathBuf>,
+    pub log_dir: Option<PathBuf>,
     log: Mutex<Option<(PathBuf, BufWriter<File>)>>,
     log_failed: AtomicBool,
     pub rx_bytes: AtomicU64,
@@ -256,7 +254,7 @@ impl Link {
             let path = folder.join(format!("{}.bvoo", file_stamp(now_ms())));
             let made = std::fs::create_dir_all(folder).and_then(|_| File::create(&path)).and_then(|f| {
                 let mut w = BufWriter::new(f);
-                w.write_all(MAGIC)?;
+                w.write_all(BVOO_MAGIC)?;
                 Ok(w)
             });
             match made {

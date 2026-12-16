@@ -3,7 +3,7 @@
 //! Os sensores saem da física (`physics`, `orbit`) e entram no mesmo computador de voo que
 //! roda na placa (`boitata-core`): o que decide abrir o paraquedas aqui é o código de voo.
 
-use boitata_bridge::simulator::{flight_computer, Config, Fail, Sim};
+use boitata_bridge::simulator::{Board, Config, Fail, Sim};
 use boitata_bridge::{exit_when_stdin_closes, now_ms, planner::Site, profile::*, transport::Transport, Rng};
 use boitata_core::auth::key_from_phrase;
 use boitata_core::fc::TxQueue;
@@ -87,7 +87,7 @@ fn main() -> anyhow::Result<()> {
     let link = Transport::open(&args.link)?;
     let key = key_from_phrase(&args.key);
     let mut seed = Rng::new(now_ms());
-    let mut fc = flight_computer(&profile, key, seed.next_u64() as u32);
+    let mut board = Board::new(&profile, key, seed.next_u64());
     let mut pad = (profile.kind == Kind::Rocket && !args.no_pad_box).then(|| PadBox::new(key, seed.next_u64() as u32));
     tracing::info!("{}: {} por {}", args.preset, profile.name, args.link);
     let site = Site { lat: args.lat, lon: args.lon, elev: args.elev };
@@ -100,7 +100,7 @@ fn main() -> anyhow::Result<()> {
     let mut buf = [0u8; 2048];
     let started = Instant::now();
     let mut due = started;
-    let mut state = fc.state;
+    let mut state = board.fc.state;
     // O rádio é lido noutra linha de execução: a leitura espera até 200 ms.
     let link = std::sync::Arc::new(link);
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Packet>();
@@ -128,24 +128,17 @@ fn main() -> anyhow::Result<()> {
     loop {
         while let Ok(p) = cmd_rx.try_recv() {
             if sim.radio() {
-                fc.command(&p, &mut tx);
+                board.fc.command(&p, &mut tx);
                 if let Some(r) = pad.as_mut().and_then(|b| b.command(&p)) {
                     let _ = link.write(&r.to_frame());
                 }
             }
         }
-        let s = sim.step(DT);
-        let out = fc.step(&s, &mut tx);
-        sim.feedback(&fc, out);
+        board.step(&mut sim, DT, &mut tx);
+        let fc = &board.fc;
         if fc.state != state {
             tracing::info!("T{:.1} s: {:?} → {:?} a {:.0} m, {:.1} m/s", sim.t(), state, fc.state, fc.alt(), fc.vz());
             state = fc.state;
-        }
-        if out.reboot {
-            tracing::info!("reiniciando o computador de voo");
-            let params = fc.params.clone();
-            fc = flight_computer(&profile, key, seed.next_u64() as u32);
-            fc.params = params;
         }
         if let Some(b) = &mut pad {
             let mut q = heapless::Vec::new();
