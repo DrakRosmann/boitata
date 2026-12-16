@@ -24,6 +24,7 @@ pub mod id {
     pub const PAD: u16 = 9;
     pub const LOG_INFO: u16 = 10;
     pub const LOG_DATA: u16 = 11;
+    pub const TRAJECTORY: u16 = 12;
 }
 
 macro_rules! code_enum {
@@ -52,6 +53,9 @@ code_enum! {
         Probe = 2,
         /// Nave em órbita: CubeSat, satélite, cápsula.
         Spacecraft = 3,
+        /// Lançador com uma nave em cima: na rampa e na subida conta os estágios; depois da separação,
+        /// vale como nave.
+        Launcher = 4,
     }
 }
 
@@ -112,6 +116,13 @@ code_enum! {
         SafeMode = 20,
         /// Reiniciou em voo e continuou de onde estava (arg: fase retomada).
         Resumed = 21,
+        /// Largou a coifa.
+        Fairing = 22,
+        /// A nave se soltou do último estágio do lançador.
+        Separation = 23,
+        /// Motor da nave ligado e desligado (arg: estágio da nave).
+        BurnStart = 24,
+        BurnEnd = 25,
     }
 }
 
@@ -384,6 +395,15 @@ message! {
         rate_x: i16, rate_y: i16, rate_z: i16, point_err: u16,
         wheel_x: i16, wheel_y: i16, wheel_z: i16,
         stored_kb: u32, sent_kb: u32, panel_c: i8, boots: u16, antenna: u8,
+    }
+}
+
+message! {
+    /// Onde está e para onde vai, no referencial equatorial centrado na Terra (TEME): km e km/s.
+    /// Vale em qualquer trajetória, também na subida e longe da Terra, onde elementos não servem.
+    /// `thrust_n` é o empuxo de agora; `prop_kg`, o propelente que sobra na nave.
+    Trajectory {
+        epoch_ms: u64, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, thrust_n: f32, prop_kg: f32, mass_kg: f32, stage: u8,
     }
 }
 

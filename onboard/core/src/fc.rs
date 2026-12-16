@@ -6,7 +6,7 @@
 use crate::auth::{Guard, Key, Verdict, DEFAULT_KEY};
 use crate::estimator::{pressure_altitude, Estimator, Meas};
 use crate::frame::Packet;
-use crate::msg::{self, deploy, flag, id, Ack, AckResult, Class, Cmd, Command, Env, Event, EventCode, Nav, Orbit, Param, Reason, Space, State, Status};
+use crate::msg::{self, deploy, flag, id, Ack, AckResult, Class, Cmd, Command, Env, Event, EventCode, Nav, Orbit, Param, Reason, Space, State, Status, Trajectory};
 use crate::params::{self, Params};
 use crate::resume::{self, Snapshot};
 use crate::G0;
@@ -49,6 +49,10 @@ pub struct Sensors {
     /// Só naves.
     pub space: Option<Space>,
     pub orbit: Option<Orbit>,
+    pub trajectory: Option<Trajectory>,
+    /// Chaves do lançador: coifa largada, nave solta.
+    pub fairing: bool,
+    pub separated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -104,6 +108,9 @@ pub struct FlightComputer {
     next_env: u32,
     next_orbit: u32,
     next_param: u32,
+    next_traj: u32,
+    fairing: bool,
+    burning: bool,
     out: Outputs,
     started: bool,
     /// Somado ao relógio da placa: um voo retomado continua no tempo em que estava.
@@ -178,6 +185,9 @@ impl FlightComputer {
             next_env: 0,
             next_orbit: 0,
             next_param: 0,
+            next_traj: 0,
+            fairing: false,
+            burning: false,
             out: Outputs::default(),
             started: false,
             clock: 0,
@@ -241,6 +251,10 @@ impl FlightComputer {
         self.s.t_ms
     }
 
+    /// Está valendo como nave: nasceu em órbita ou já se soltou do lançador.
+    fn craft(&self) -> bool {
+        self.class == Class::Spacecraft || (self.class == Class::Launcher && self.state >= State::Detumble)
+    }
     fn on_ground(&self) -> bool {
         matches!(self.state, State::Boot | State::Ground | State::Armed)
     }
@@ -285,18 +299,19 @@ impl FlightComputer {
         if !self.started {
             self.started = true;
             self.event(EventCode::Boot, 0);
-            self.enter(if self.class == Class::Spacecraft { State::Detumble } else { State::Ground });
+            self.enter(if self.craft() || s.separated { State::Detumble } else { State::Ground });
         }
         self.out.mode = None;
         self.out.reboot = false;
         let dt = dt_ms as f32 / 1000.0;
 
-        if self.class == Class::Spacecraft {
+        if self.craft() {
             self.step_space();
         } else {
             self.estimate(dt);
             match self.class {
                 Class::Rocket => self.step_rocket(dt_ms),
+                Class::Launcher => self.step_launcher(dt_ms),
                 _ => self.step_probe(dt_ms),
             }
             self.step_deploy();
@@ -413,6 +428,14 @@ impl FlightComputer {
             use_acc: rising && self.s.acc.is_some() && self.s.gyro.is_some(),
         };
         self.est.step(&m, dt);
+        if self.class == Class::Launcher
+            && !self.on_ground()
+            && let Some(g) = self.fresh_gps()
+        {
+            // Acima de uns 50 km não há pressão para medir: vale a navegação por satélite.
+            self.est.h = g.alt_msl - self.est.reference().1;
+            self.est.v = g.vu;
+        }
         if !self.on_ground() && self.state != State::Landed {
             self.max_alt = self.max_alt.max(self.est.h);
             self.max_vel = self.max_vel.max(self.est.v);
@@ -502,6 +525,43 @@ impl FlightComputer {
         }
     }
 
+    /// Só observa: quem dirige o lançador é o computador dele.
+    fn step_launcher(&mut self, dt_ms: u32) {
+        let ax = self.s.acc.map_or(0.0, |a| a[0]);
+        if self.s.fairing && !self.fairing {
+            self.fairing = true;
+            self.event(EventCode::Fairing, 0);
+        }
+        match self.state {
+            State::Ground | State::Armed => {
+                let up = self.state == State::Armed && self.est.h > self.p(params::LIFTOFF_ALT) && self.est.v > 5.0;
+                if Self::held(&mut self.hold_ms, up, dt_ms, 200) {
+                    self.t_liftoff = self.s.t_ms;
+                    self.stage = 1;
+                    self.max_alt = 0.0;
+                    self.fairing = false;
+                    self.enter(State::Boost);
+                    self.event(EventCode::Liftoff, 1);
+                }
+            }
+            State::Boost if Self::held(&mut self.hold_ms, ax < 1.5, dt_ms, 100) => {
+                self.enter(State::Coast);
+                self.event(EventCode::Burnout, self.stage);
+            }
+            State::Coast => {
+                if self.s.separated {
+                    self.event(EventCode::Separation, 0);
+                    self.enter(State::Detumble);
+                } else if Self::held(&mut self.hold_ms, ax > 2.0, dt_ms, 100) {
+                    self.stage += 1;
+                    self.enter(State::Boost);
+                    self.event(EventCode::StageIgnition, self.stage);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn apogee(&mut self) {
         self.t_apogee = Some(self.s.t_ms);
         self.enter(State::Ballistic);
@@ -575,6 +635,13 @@ impl FlightComputer {
     }
 
     fn step_space(&mut self) {
+        if let Some(t) = self.s.trajectory {
+            let on = t.thrust_n > 0.0;
+            if on != self.burning {
+                self.burning = on;
+                self.event(if on { EventCode::BurnStart } else { EventCode::BurnEnd }, t.stage);
+            }
+        }
         let Some(sp) = self.s.space else { return };
         let rate = [sp.rate_x, sp.rate_y, sp.rate_z].iter().map(|r| (*r as i32).abs()).max().unwrap_or(0);
         if (sp.soc as f32) < self.p(params::SAFE_SOC) && self.state != State::Safe {
@@ -663,7 +730,7 @@ impl FlightComputer {
         match Cmd::from_u8(c.cmd).ok_or(invalid)? {
             Cmd::Ping => Ok(()),
             Cmd::Arm => {
-                if self.class == Class::Spacecraft {
+                if self.craft() {
                     return Err(Reason::WrongVehicle);
                 }
                 self.arm_check()?;
@@ -707,7 +774,7 @@ impl FlightComputer {
             }
             Cmd::ParamSet => {
                 let (i, v) = c.arg_param().ok_or(invalid)?;
-                if self.class != Class::Spacecraft && self.state != State::Ground {
+                if !self.craft() && self.state != State::Ground {
                     return Err(Reason::NotOnGround);
                 }
                 if !self.params.set(i as usize, v) {
@@ -732,7 +799,7 @@ impl FlightComputer {
                 Ok(())
             }
             Cmd::Reboot => {
-                if !matches!(self.state, State::Ground | State::Landed) && self.class != Class::Spacecraft {
+                if !matches!(self.state, State::Ground | State::Landed) && !self.craft() {
                     return Err(Reason::NotOnGround);
                 }
                 self.out.reboot = true;
@@ -750,7 +817,7 @@ impl FlightComputer {
                 Ok(())
             }
             Cmd::SetMode => {
-                if self.class != Class::Spacecraft {
+                if !self.craft() {
                     return Err(Reason::WrongVehicle);
                 }
                 let m = c.arg_u8().and_then(State::from_u8).filter(|m| *m >= State::Detumble).ok_or(invalid)?;
@@ -763,7 +830,7 @@ impl FlightComputer {
             }
             Cmd::LogRead | Cmd::LogErase => {
                 // Em voo o rádio é da telemetria, e apagar com o foguete armado tiraria a gravação.
-                if !matches!(self.state, State::Ground | State::Landed) && self.class != Class::Spacecraft {
+                if !matches!(self.state, State::Ground | State::Landed) && !self.craft() {
                     return Err(Reason::NotOnGround);
                 }
                 self.log_cmd = Some(if c.cmd == Cmd::LogErase as u8 {
@@ -798,7 +865,7 @@ impl FlightComputer {
     pub fn status(&self) -> Status {
         let f = |on: bool, b: u16| if on { b } else { 0 };
         let d = |on: bool, b: u8| if on { b } else { 0 };
-        let armed = self.class != Class::Spacecraft && !matches!(self.state, State::Boot | State::Ground | State::Landed);
+        let armed = !self.craft() && !matches!(self.state, State::Boot | State::Ground | State::Landed);
         Status {
             t_ms: self.s.t_ms,
             class: self.class as u8,
@@ -845,8 +912,8 @@ impl FlightComputer {
             lat: g.lat,
             lon: g.lon,
             alt_msl: g.alt_msl,
-            alt: if self.class == Class::Spacecraft { g.alt_msl } else { self.est.h },
-            vz: if self.class == Class::Spacecraft { g.vu } else { self.est.v },
+            alt: if self.craft() { g.alt_msl } else { self.est.h },
+            vz: if self.craft() { g.vu } else { self.est.v },
             vn: g.vn,
             ve: g.ve,
             acc: self.s.acc.unwrap_or([0.0; 3]),
@@ -901,12 +968,12 @@ impl FlightComputer {
             let (e, left, at) = self.pending[i];
             if t.wrapping_sub(at) < u32::MAX / 2 && left > 0 {
                 self.send(tx, id::EVENT, &e.encode());
-                self.pending[i] = (e, left - 1, t + 400);
+                self.pending[i] = (e, left - 1, t.wrapping_add(400));
             }
         }
         self.pending.retain(|(_, left, _)| *left > 0);
 
-        let nav_ms = if self.class == Class::Spacecraft { 1000 } else { (1000.0 / self.p(params::NAV_HZ)) as u32 };
+        let nav_ms = if self.craft() { 1000 } else { (1000.0 / self.p(params::NAV_HZ)) as u32 };
         if due(&mut self.next_nav, t, nav_ms) {
             let n = self.nav();
             self.send(tx, id::NAV, &n.encode());
@@ -928,6 +995,11 @@ impl FlightComputer {
         {
             self.send(tx, id::ORBIT, &o.encode());
         }
+        if let Some(j) = self.s.trajectory
+            && due(&mut self.next_traj, t, 250)
+        {
+            self.send(tx, id::TRAJECTORY, &j.encode());
+        }
         if let Some(i) = self.param_next
             && due(&mut self.next_param, t, 40)
         {
@@ -939,11 +1011,12 @@ impl FlightComputer {
     }
 }
 
-/// Passou da hora? Marca a próxima sem acumular atraso.
+/// Passou da hora? Marca a próxima sem acumular atraso. O relógio dá a volta a cada 49 dias, e uma
+/// nave passa por isso em voo.
 fn due(next: &mut u32, t: u32, every: u32) -> bool {
-    if t < *next {
+    if (t.wrapping_sub(*next) as i32) < 0 {
         return false;
     }
-    *next = if t.wrapping_sub(*next) > every { t + every } else { *next + every };
+    *next = if t.wrapping_sub(*next) > every { t } else { *next }.wrapping_add(every);
     true
 }

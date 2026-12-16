@@ -79,6 +79,7 @@ fn class_name(c: u8) -> Option<&'static str> {
         Class::Rocket => "rocket",
         Class::Probe => "probe",
         Class::Spacecraft => "spacecraft",
+        Class::Launcher => "launcher",
     })
 }
 

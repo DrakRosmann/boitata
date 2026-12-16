@@ -6,6 +6,10 @@ const LEO = A.fromElements(400, 400, 51.6, 40, 0, 10)
 const T0 = Date.UTC(2026, 11, 16, 12)
 
 describe('efemérides', () => {
+  it('os mesmos números do simulador (bridge/src/astro.rs)', () => {
+    const want = { moon: [382012.655772, -93204.548271, -24930.610129], mars: [-143283999.60127, 53114338.878276, 31216077.314719] }
+    for (const b of ['moon', 'mars'] as const) expect(norm(sub(A.position(b, T0), want[b] as A.V3)) / norm(want[b] as A.V3)).toBeLessThan(1e-9)
+  })
   it('Lua do exemplo do Meeus (12/4/1992, 0h TD)', () => {
     // λ 133,1627°, β −3,2291°, Δ 368 409,7 km, na data: desfaz a precessão fixa em 2027.
     const r = A.moon(Date.UTC(1992, 3, 12) - 59_000)
