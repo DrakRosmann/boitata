@@ -169,9 +169,11 @@ impl Shared {
     }
 
     fn orbit_view(&self) -> Value {
+        // Pelos elementos de bordo não vem nome: vale o do perfil.
+        let profile = self.station.lock().unwrap().profile.name.clone();
         let t = self.tracked.lock().unwrap();
         json!({
-            "type": "orbit", "name": t.sat.as_ref().map(|s| s.name.clone()), "tle": t.sat.as_ref().map(|s| s.tle.clone()), "onboard": t.onboard,
+            "type": "orbit", "name": t.sat.as_ref().map(|s| if s.name.trim().is_empty() { profile } else { s.name.clone() }), "tle": t.sat.as_ref().map(|s| s.tle.clone()), "onboard": t.onboard,
             "passes": t.passes, "ground": t.ground,
         })
     }

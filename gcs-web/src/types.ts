@@ -1,0 +1,143 @@
+// Mensagens entre a ponte e a interface (ver docs/protocolo.md).
+
+export interface LatLon { lat: number; lon: number }
+export interface Site extends LatLon { elev: number }
+export interface Rail { length_m: number; tilt: number; azimuth: number }
+export interface WindLayer { alt: number; speed: number; from: number }
+export interface Motor { name: string; curve: [number, number][]; propellant_kg: number; total_kg: number }
+export interface Chute { diameter_m: number; cd: number }
+export interface Stage { dry_kg: number; motor: Motor; diameter_m: number; cd: number; delay_s: number }
+export type Kind = 'rocket' | 'probe' | 'spacecraft'
+
+export interface Profile {
+  name: string
+  kind: Kind
+  freq_mhz: number
+  rocket: { stages: Stage[]; payload_kg: number; drogue: Chute; main: Chute }
+  recovery: { main_alt: number; drogue_alt: number; drogue_delay: number }
+  balloon: { payload_kg: number; ascent_rate: number; burst_alt: number; chute: Chute }
+  space: { name: string; tle1: string; tle2: string }
+}
+
+export interface LaunchConfig {
+  ignition: 'pad_box' | 'manual'
+  count_s: number
+  holds: number[]
+  max_wind: number
+  max_gust: number
+  min_sats: number
+  safe_radius: number
+  checklist: string[]
+  polls: string[]
+}
+
+export interface StationMsg {
+  site: Site | null
+  rail: Rail
+  profile: Profile
+  launch: LaunchConfig
+  wind: WindLayer[]
+  wind_source: string
+  wind_time: number
+  motors: Motor[]
+  rotator: { on: boolean; addr: string }
+  has_key: boolean
+}
+
+export type Phase = 'idle' | 'counting' | 'hold' | 'ignition' | 'flight' | 'misfire'
+export interface Criterion { id: string; ok: boolean; value: number | null; limit: number | null; from: number }
+export interface LaunchMsg {
+  phase: Phase
+  left: number
+  reason: string
+  done: boolean[]
+  votes: Record<string, boolean>
+  criteria: Criterion[]
+  safe_in: number
+  arming: boolean
+}
+
+export interface Look { az: number; el: number; range_km: number; range_rate: number }
+export interface SatNow {
+  lat: number; lon: number; alt_km: number; speed: number; sunlit: boolean
+  look: Look | null; doppler: number | null; freq_mhz: number; next_aos: number | null; next_los: number | null
+}
+export interface Pad {
+  connected: boolean; key: boolean; armed: boolean; continuity: boolean; siren: boolean; firing: boolean; fired: boolean
+  batt: number; wind: number | null; wind_dir: number; gust: number | null; temp: number | null; humidity: number; pressure: number | null
+}
+export interface SpaceNow {
+  soc: number; sunlit: boolean; solar_w: number; load_w: number; rates: [number, number, number]; point_err: number
+  wheels: [number, number, number]; stored_kb: number; sent_kb: number; panel_c: number; boots: number; antenna: boolean
+}
+
+export interface Telemetry {
+  t: number
+  connected: boolean; known: boolean; tracker: boolean
+  kind: Kind | null; state: string | null; stage: number; armed: boolean
+  gps: boolean; baro: boolean; imu: boolean; logging: boolean
+  low_batt: boolean; lockout: boolean; buzzer: boolean; default_key: boolean; payload_on: boolean
+  deploy: { drogue_cmd: boolean; main_cmd: boolean; drogue_ok: boolean; main_ok: boolean; drogue_ready: boolean; main_ready: boolean }
+  batt: number; current: number; temp: number; tc_ok: number; tc_bad: number
+  max_alt: number; max_v: number; max_g: number; fw: string
+  t_ms: number; t_flight: number | null
+  lat: number | null; lon: number | null; alt_msl: number; alt: number; vz: number; vn: number; ve: number
+  speed: number; mach: number | null; g: number; acc: [number, number, number]; tilt: number; tilt_az: number; roll_rate: number
+  pressure: number | null; sats: number; fix: number; pos_at: number | null
+  dist: number | null; bearing: number | null; look: { az: number; el: number; range: number } | null
+  landing: (LatLon & { eta: number; dist: number | null }) | null
+  loss: number; rate: number; received: number; lost: number
+  pad: Pad | null
+  env: { temp: number | null; humidity: number | null; uv: number | null; radiation: number | null; light: number | null } | null
+  space: SpaceNow | null
+  sat: SatNow | null
+  link: { down: string | null; rx_bytes: number; errors: number }
+}
+
+export interface FlightEvent { n: number; t_ms: number; t: number | null; code: string; arg: number; alt: number; vz: number; at: number }
+/** [s de bordo, lat, lon, altura, velocidade vertical] */
+export type TrackPoint = [number, number, number, number, number]
+
+export interface Plan {
+  apogee: number; t_apogee: number; max_v: number; max_mach: number; max_q: number; max_g: number
+  rail_speed: number; twr: number; flight_s: number; touchdown_v: number; mass: number; impulse: number; motor_class: string
+  landing: [number, number]; landing_dist: number; landing_bearing: number
+  events: { t: number; code: string; alt: number }[]
+  track: { t: number; lat: number; lon: number; alt: number; v: number; g: number }[]
+  points: [number, number][]
+  center: [number, number]; r50: number; r95: number; max_range: number
+  warnings: { id: string; level: 'warn' | 'crit'; value: number; limit: number }[]
+}
+
+export interface Pass { aos: number; los: number; tca: number; max_el: number; az_aos: number; az_los: number; sunlit: boolean; track: [number, number, number][] }
+export interface OrbitMsg { name: string | null; tle: [string, string] | null; onboard: boolean; passes: Pass[]; ground: [number, number, number][] }
+
+export interface Flight {
+  n: number; at: number; vehicle: string; kind: string; max_alt: number; max_v: number; max_g: number; duration_s: number
+  predicted_apogee: number | null; landing: [number, number] | null; landing_dist: number | null; outcome: string; log_file: string | null; notes: string
+}
+
+export interface ReplayState { file: string; t: number; duration: number; speed: number; paused: boolean; start_ms: number }
+export interface ParamDef { name: string; default: number; min: number; max: number }
+export interface Hello { bridge: string; version: string; link: string; replay: boolean; log_file: string | null; presets: { id: string; profile: Profile }[]; motors: Motor[] }
+
+export type ServerMessage =
+  | ({ type: 'hello' } & Hello)
+  | ({ type: 'station' } & StationMsg)
+  | ({ type: 'telemetry' } & Telemetry)
+  | ({ type: 'launch' } & LaunchMsg)
+  | { type: 'events'; events: FlightEvent[] }
+  | { type: 'event'; event: FlightEvent }
+  | { type: 'track_reset' }
+  | { type: 'track'; points: TrackPoint[] }
+  | { type: 'ack'; cmd: string; result: string; reason: string }
+  | { type: 'params'; values: Record<string, number>; defs: ParamDef[] }
+  | { type: 'param'; name: string; value: number }
+  | { type: 'plan'; plan: Plan | null; error?: string | null }
+  | ({ type: 'orbit' } & OrbitMsg)
+  | { type: 'flights'; flights: Flight[] }
+  | ({ type: 'replay' } & ReplayState)
+  | { type: 'notice'; key: string; names: string[] }
+  | { type: 'error'; message: string }
+
+export type Patch = Partial<Pick<StationMsg, 'site' | 'rail' | 'profile' | 'launch' | 'wind' | 'rotator'>> & { key?: string }

@@ -1,0 +1,109 @@
+// Analisar: gráficos do voo atual (ou da reprodução), exportação e diário.
+
+import { useState } from 'react'
+import { Chart } from '../components/Chart'
+import { Confirm, Stat } from '../components/Fields'
+import { Icon } from '../components/Icons'
+import { download, toCsv, toKml } from '../lib/export'
+import { dateTime, fmtDist, fmtDuration } from '../lib/format'
+import { num, t as tr } from '../lib/i18n'
+import { eventName } from '../lib/labels'
+import { station, useChannels } from '../lib/store'
+import { liftoffAt } from './FlyView'
+
+export function AnalyzeView() {
+  useChannels('ui')
+  const [pg, setPg] = useState<'flight' | 'log'>('flight')
+  return (
+    <div className="page">
+      <nav className="pnav"><div className="ph">{tr('Analisar')}</div>
+        <button className={pg === 'flight' ? 'on' : ''} onClick={() => setPg('flight')}>{tr('Este voo')}</button>
+        <button className={pg === 'log' ? 'on' : ''} onClick={() => setPg('log')}>{tr('Diário de voos')}</button>
+      </nav>
+      <div className="pbody">{pg === 'flight' ? <ThisFlight /> : <Logbook />}</div>
+    </div>
+  )
+}
+
+function ThisFlight() {
+  useChannels('events', 'track', 'plan')
+  const [all, setAll] = useState(false)
+  const [table, setTable] = useState(false)
+  const t0 = liftoffAt()
+  const land = station.events.findLast((e) => e.code === 'Landed')
+  const base = t0 ?? 0
+  const from = all || t0 === null ? -Infinity : t0 - 3
+  const to = all || !land ? Infinity : land.t_ms / 1000 + 5
+  const s = station.samples.filter((x) => x.t >= from && x.t <= to)
+  const marks = station.events.map((e) => ({ x: e.t_ms / 1000 - base, label: eventName(e.code) }))
+  const pick = (f: (x: (typeof s)[number]) => number) => s.map((x) => [x.t - base, f(x)] as [number, number])
+  const name = `${station.station?.profile.name ?? 'voo'}-${new Date().toISOString().slice(0, 16).replaceAll(':', '')}`.replaceAll(/[^\w.-]+/g, '_')
+  const t = station.telem
+  const pl = station.plan
+  const charts = [
+    { title: tr('Altura'), unit: 'm', f: (x: (typeof s)[number]) => x.alt, d: 0, zero: true, plan: true },
+    { title: tr('Velocidade vertical'), unit: 'm/s', f: (x: (typeof s)[number]) => x.vz, d: 1 },
+    { title: tr('Aceleração medida'), unit: 'g', f: (x: (typeof s)[number]) => x.g, d: 1, zero: true },
+    { title: tr('Inclinação'), unit: '°', f: (x: (typeof s)[number]) => x.tilt, d: 0, zero: true },
+    { title: tr('Bateria'), unit: 'V', f: (x: (typeof s)[number]) => x.batt, d: 2, span: 1 },
+    { title: tr('Pacotes perdidos'), unit: '%', f: (x: (typeof s)[number]) => x.loss, d: 0, zero: true, span: 10 },
+  ]
+  return (
+    <>
+      <h2>{tr('Este voo')}</h2>
+      <p className="desc">{t0 === null ? tr('Ainda não houve decolagem. Os gráficos mostram o que chegou desde que esta tela abriu.') : tr('Tempo em segundos desde a decolagem. As linhas verticais são os eventos.')}</p>
+      <div className="brow">
+        <button className="btn" disabled={!s.length} onClick={() => download(`${name}.csv`, toCsv(s.map((x) => ({ ...x, t: x.t - base }))), 'text/csv')}><Icon.download />CSV</button>
+        <button className="btn" disabled={station.track.length < 2} onClick={() => download(`${name}.kml`, toKml(station.station?.profile.name ?? 'Boitatá', station.track, station.events, station.station?.site?.elev ?? 0, eventName), 'application/vnd.google-earth.kml+xml')}><Icon.download />KML (Google Earth)</button>
+        <button className={`btn ${table ? 'on' : ''}`} onClick={() => setTable(!table)}>{tr('Ver em tabela')}</button>
+        {t0 !== null && <label className="tog"><input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} />{tr('Incluir o tempo na rampa')}</label>}
+      </div>
+      {t0 !== null && (
+        <div className="sumgrid">
+          <div className="scard"><h4>{tr('Apogeu')}</h4><b>{fmtDist(t?.max_alt ?? 0)}</b>{pl && <small>{tr('previsto {a}', { a: fmtDist(pl.apogee) })}</small>}</div>
+          <div className="scard"><h4>{tr('Velocidade máxima')}</h4><b>{num(t?.max_v ?? 0, 0)}<small>m/s</small></b>{pl && pl.max_v > 0 && <small>{tr('previsto {a}', { a: `${num(pl.max_v, 0)} m/s` })}</small>}</div>
+          <div className="scard"><h4>{tr('Aceleração máxima')}</h4><b>{num(t?.max_g ?? 0, 1)}<small>g</small></b></div>
+          <div className="scard"><h4>{tr('Duração')}</h4><b>{t?.t_flight != null ? fmtDuration(t.t_flight) : '—'}</b>{pl && <small>{tr('previsto {a}', { a: fmtDuration(pl.flight_s) })}</small>}</div>
+        </div>
+      )}
+      {table ? (
+        <div className="tblw"><table className="mav"><thead><tr><th>s</th>{charts.map((c) => <th key={c.title}>{c.title}, {c.unit}</th>)}</tr></thead><tbody>
+          {s.filter((_, i) => i % Math.max(1, Math.ceil(s.length / 300)) === 0).map((x) => <tr key={x.t}><td>{num(x.t - base, 1)}</td>{charts.map((c) => <td key={c.title}>{num(c.f(x), c.d)}</td>)}</tr>)}
+        </tbody></table></div>
+      ) : (
+        <div className="charts">
+          {charts.map((c) => {
+            const real = { name: tr('medido'), slot: 1 as const, pts: pick(c.f) }
+            const plan = c.plan && t0 !== null && pl ? [{ name: tr('previsto'), slot: 2 as const, pts: pl.track.map((p) => [p.t, p.alt] as [number, number]) }] : []
+            return <Chart key={c.title} title={c.title} unit={c.unit} digits={c.d} zero={c.zero} span={c.span} series={[...plan, real]} marks={marks} />
+          })}
+        </div>
+      )}
+      {station.events.length > 0 && <div className="evlist">{station.events.map((e) => <div key={`${e.n}-${e.t_ms}`}><span className="t">{e.t === null ? '' : `T+${num(e.t, 1)} s`}</span><span /><span>{eventName(e.code)} · {fmtDist(e.alt)} · {num(e.vz, 0)} m/s</span></div>)}</div>}
+    </>
+  )
+}
+
+function Logbook() {
+  useChannels('flights')
+  const f = [...station.flights].reverse()
+  return (
+    <>
+      <h2>{tr('Diário de voos')}</h2>
+      <p className="desc">{tr('Cada voo entra aqui sozinho quando pousa, ou depois de 10 min sem sinal. O arquivo .bvoo guarda tudo o que passou no rádio e pode ser reproduzido.')}</p>
+      {!f.length && <p className="hint">{tr('Nenhum voo ainda.')}</p>}
+      {f.map((x) => (
+        <div key={x.n} className="card flight">
+          <h3>{tr('Voo {n}', { n: x.n })} · {x.vehicle} · {dateTime(x.at)} <span className={`tag ${x.outcome === 'landed' ? 'go' : 'no'}`}>{x.outcome === 'landed' ? tr('pousou') : tr('sinal perdido')}</span></h3>
+          <div className="vals four">
+            <Stat k={tr('Apogeu')} v={fmtDist(x.max_alt)} u={x.predicted_apogee ? tr('previsto {a}', { a: fmtDist(x.predicted_apogee) }) : ''} />
+            <Stat k={tr('Velocidade máxima')} v={num(x.max_v, 0)} u="m/s" /><Stat k={tr('Duração')} v={fmtDuration(x.duration_s)} />
+            <Stat k={tr('Pousou a')} v={x.landing_dist !== null ? fmtDist(x.landing_dist) : '—'} />
+          </div>
+          <textarea className="lines" rows={2} defaultValue={x.notes} placeholder={tr('Anotações do voo')} aria-label={tr('Anotações do voo')} onBlur={(e) => e.target.value !== x.notes && station.send({ cmd: 'flight_note', n: x.n, text: e.target.value })} />
+          <div className="brow pad">{x.landing && <code>{x.landing[0].toFixed(6)}, {x.landing[1].toFixed(6)}</code>}{x.log_file && <code title={x.log_file}>{x.log_file.split(/[\\/]/).pop()}</code>}<span className="sp" /><Confirm ask={tr('Apagar mesmo?')} onConfirm={() => station.send({ cmd: 'flight_delete', n: x.n })}>{tr('Apagar do diário')}</Confirm></div>
+        </div>
+      ))}
+    </>
+  )
+}
