@@ -99,7 +99,10 @@ pub enum Phase {
 /// O que a estação mede agora. `None` = não dá para saber (não segura a contagem).
 #[derive(Clone, Debug, Default)]
 pub struct Cond {
+    /// Foguete com paraquedas: recuperação pronta e rampa quase em pé.
     pub rocket: bool,
+    /// Acende pela caixa de ignição.
+    pub pad: bool,
     pub connected: bool,
     pub sensors: bool,
     pub gps_sats: Option<u8>,
@@ -196,7 +199,7 @@ impl Launch {
             add("tilt", c.tilt <= 20.0, Some(c.tilt), Some(20.0), 120);
         }
         add("armed", c.armed, None, None, 30);
-        if c.rocket && cfg.ignition == Ignition::PadBox {
+        if c.pad && cfg.ignition == Ignition::PadBox {
             add("pad_link", c.pad_link, None, None, 120);
             add("pad_key", c.pad_key, None, None, 30);
             add("pad_continuity", c.pad_cont, None, None, 30);
@@ -325,7 +328,7 @@ impl Launch {
                 if let Some(b) = self.blocking(cfg, c, left) {
                     return self.hold(b.id, now);
                 }
-                let pad = c.rocket && cfg.ignition == Ignition::PadBox;
+                let pad = c.pad && cfg.ignition == Ignition::PadBox;
                 if pad && left <= TERMINAL_S && !self.arm_sent {
                     self.arm_sent = true;
                     return vec![Action::PadArm];
@@ -337,7 +340,7 @@ impl Launch {
                 vec![]
             }
             Phase::Ignition => {
-                let limit = if c.rocket && cfg.ignition == Ignition::PadBox { 8.0 } else { 120.0 };
+                let limit = if c.pad && cfg.ignition == Ignition::PadBox { 8.0 } else { 120.0 };
                 if -left > limit {
                     self.phase = Phase::Misfire;
                     self.t0 = None;
@@ -373,7 +376,7 @@ mod tests {
 
     fn good() -> Cond {
         Cond {
-            rocket: true, connected: true, sensors: true, gps_sats: Some(10), batt_ok: true, logging: true, ready: true, tilt: 3.0, armed: true, lifted: false,
+            rocket: true, pad: true, connected: true, sensors: true, gps_sats: Some(10), batt_ok: true, logging: true, ready: true, tilt: 3.0, armed: true, lifted: false,
             pad_link: true, pad_key: true, pad_cont: true, pad_armed: false, wind: Some(4.0), gust: Some(6.0), range: None, ui: true,
         }
     }
@@ -476,7 +479,7 @@ mod tests {
         assert_eq!(l.phase, Phase::Ignition);
 
         let cfg = Config { ignition: Ignition::PadBox, ..cfg };
-        let (mut l, mut c) = (ready(&cfg), Cond { rocket: false, ready: false, tilt: 80.0, pad_link: false, ..good() });
+        let (mut l, mut c) = (ready(&cfg), Cond { rocket: false, pad: false, ready: false, tilt: 80.0, pad_link: false, ..good() });
         l.start(&cfg, &c, 0).unwrap();
         assert!(run(&mut l, &cfg, &mut c, 0, 60).is_empty());
         assert_eq!(l.phase, Phase::Ignition);

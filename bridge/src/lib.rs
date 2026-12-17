@@ -1,12 +1,17 @@
 //! Partes comuns da ponte e do veículo simulado.
 
+pub mod ascent;
+pub mod astro;
 pub mod geo;
+pub mod mission;
 pub mod motor;
 pub mod onboard;
 pub mod orbit;
 pub mod physics;
 pub mod planner;
 pub mod profile;
+pub mod scenario;
+pub mod simctl;
 pub mod simulator;
 pub mod transport;
 

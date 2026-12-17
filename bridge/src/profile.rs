@@ -1,5 +1,6 @@
 //! Perfil do veículo: o que a estação precisa saber para planejar o voo e simular.
 
+use crate::ascent::{launchers, Launcher};
 use crate::motor::{generic_motors, space_engines, Engine, Motor};
 use crate::physics::{Balloon, Chute, Rocket, Stage};
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,8 @@ pub struct Space {
     /// Carga útil, o que sobra depois de todos os estágios, kg.
     pub payload_kg: f64,
     pub stages: Vec<SpaceStage>,
+    /// Foguete que leva a nave; sem ele, ela já está em órbita.
+    pub launcher: Option<Launcher>,
     pub plan: Option<FlightPlan>,
 }
 
@@ -107,6 +110,12 @@ impl Space {
         }
         if self.stages.len() > 6 || !ok(self.payload_kg, 0.0, 1e6) || self.stages.iter().any(|s| !ok(s.dry_kg, 0.0, 1e6) || !ok(s.prop_kg, 0.0, 1e7) || !ok(s.engine.thrust_n, 0.0, 1e8) || !ok(s.engine.isp_s, 1.0, 20_000.0)) {
             return Err("estágios da nave: massa, empuxo ou impulso específico inválido".into());
+        }
+        if let Some(l) = &self.launcher {
+            l.check()?;
+            if p.perigee_km == 0.0 {
+                return Err("órbita de partida: com lançador, diga a altura dela".into());
+            }
         }
         if let Some(p) = &self.plan {
             let r = p.r.iter().map(|x| x * x).sum::<f64>().sqrt();
@@ -159,6 +168,10 @@ pub fn presets() -> Vec<(&'static str, Profile)> {
     let at = |main_alt, drogue_alt| Recovery { main_alt, drogue_alt, drogue_delay: 0.0 };
     let hpr = rocket("Alta potência (K)", one("Genérico K", 5.0, 0.102, 0.5), 1.0, 0.6, 2.1, at(250.0, 0.0));
     let stage = |dry_kg, prop_kg, engine: &str| SpaceStage { dry_kg, prop_kg, engine: space_engines().into_iter().find(|e| e.name == engine).expect("motor de nave") };
+    let on = |i: usize, mut p: Profile| {
+        p.space.launcher = Some(launchers().swap_remove(i));
+        p
+    };
     let craft = |name: &str, freq_mhz, mission, (perigee_km, apogee_km, inc), (pe, ap), payload_kg, stages| Profile {
         name: name.into(),
         kind: Kind::Spacecraft,
@@ -201,21 +214,21 @@ pub fn presets() -> Vec<(&'static str, Profile)> {
         ),
         ("sondagem_leve", rocket("Sondagem leve, um estágio", one("Sondagem leve, um estágio", 110.0, 0.3, 0.45), 60.0, 1.2, 8.0, at(2000.0, 5000.0))),
         ("balao", Profile { name: "Sonda em balão (30 km)".into(), kind: Kind::Probe, ..hpr.clone() }),
-        ("nave", craft("CubeSat em órbita baixa", 437.5, Mission::Earth, (500.0, 500.0, 97.4), (0.0, None), 4.0, vec![stage(0.8, 0.4, "Gás frio 50 mN")])),
-        ("observacao", craft("Observação da Terra", 2250.0, Mission::Earth, (600.0, 600.0, 97.8), (0.0, None), 130.0, vec![stage(20.0, 25.0, "Hidrazina 22 N")])),
-        ("geo", craft("Satélite geoestacionário", 4200.0, Mission::Geo, (250.0, 35_786.0, 6.0), (0.0, None), 1800.0, vec![stage(200.0, 1600.0, "Bipropelente 450 N")])),
+        ("nave", on(0, craft("CubeSat em órbita baixa", 437.5, Mission::Earth, (500.0, 500.0, 97.4), (0.0, None), 4.0, vec![stage(0.8, 0.4, "Gás frio 50 mN")]))),
+        ("observacao", on(0, craft("Observação da Terra", 2250.0, Mission::Earth, (520.0, 520.0, 97.5), (0.0, None), 130.0, vec![stage(20.0, 25.0, "Hidrazina 22 N")]))),
+        ("geo", on(1, craft("Satélite geoestacionário", 4200.0, Mission::Geo, (250.0, 35_786.0, 6.0), (0.0, None), 1800.0, vec![stage(200.0, 1600.0, "Bipropelente 450 N")]))),
         (
             "lua",
-            craft("Sonda em órbita da Lua", 2250.0, Mission::Moon, (200.0, 200.0, 28.5), (100.0, Some(100.0)), 420.0, vec![stage(350.0, 2300.0, "Estágio a querosene 25 kN"), stage(90.0, 380.0, "Bipropelente 450 N")]),
+            on(1, craft("Sonda em órbita da Lua", 2250.0, Mission::Moon, (200.0, 200.0, 28.5), (100.0, Some(100.0)), 420.0, vec![stage(350.0, 2300.0, "Estágio a querosene 25 kN"), stage(90.0, 380.0, "Bipropelente 4 kN")])),
         ),
-        ("lua_passagem", craft("Passagem pela Lua", 2250.0, Mission::Moon, (200.0, 200.0, 28.5), (250.0, None), 110.0, vec![stage(60.0, 420.0, "Estágio sólido 65 kN"), stage(4.0, 6.0, "Monopropelente verde 1 N")])),
+        ("lua_passagem", on(0, craft("Passagem pela Lua", 2250.0, Mission::Moon, (200.0, 200.0, 28.5), (250.0, None), 110.0, vec![stage(60.0, 420.0, "Estágio sólido 65 kN"), stage(4.0, 6.0, "Monopropelente verde 1 N")]))),
         (
             "marte",
-            craft("Sonda em órbita de Marte", 8420.0, Mission::Mars, (300.0, 300.0, 28.5), (400.0, Some(40_000.0)), 700.0, vec![stage(800.0, 4000.0, "Estágio a hidrogênio 100 kN"), stage(200.0, 750.0, "Bipropelente 450 N")]),
+            on(1, craft("Sonda em órbita de Marte", 8420.0, Mission::Mars, (300.0, 300.0, 28.5), (400.0, Some(40_000.0)), 700.0, vec![stage(800.0, 4000.0, "Estágio a hidrogênio 100 kN"), stage(200.0, 750.0, "Bipropelente 4 kN")])),
         ),
         (
             "venus",
-            craft("Sonda em órbita de Vênus", 8420.0, Mission::Venus, (300.0, 300.0, 28.5), (500.0, Some(60_000.0)), 500.0, vec![stage(800.0, 4000.0, "Estágio a hidrogênio 100 kN"), stage(180.0, 620.0, "Bipropelente 450 N")]),
+            on(1, craft("Sonda em órbita de Vênus", 8420.0, Mission::Venus, (300.0, 300.0, 28.5), (500.0, Some(60_000.0)), 500.0, vec![stage(800.0, 4000.0, "Estágio a hidrogênio 100 kN"), stage(180.0, 620.0, "Bipropelente 4 kN")])),
         ),
     ]
 }

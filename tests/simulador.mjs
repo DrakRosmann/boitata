@@ -240,7 +240,7 @@ const falhas = await suite('Ponte + simulador', [
     const alvos = []
     const rotor = createServer((k) => k.on('data', (d) => { alvos.push(d.toString().trim()); k.write('RPRT 0\n') }))
     await new Promise((r) => rotor.listen(0, '127.0.0.1', r))
-    const s = await pilha({ preset: 'nave' })
+    const s = await pilha({ preset: 'nave', sim: ['--in-orbit', '--one-station'] })
     try {
       const c = await s.cliente()
       const perfil = c.last.hello.presets.find((p) => p.id === 'nave').profile
@@ -333,10 +333,73 @@ const falhas = await suite('Ponte + simulador', [
     } finally { s.stop() }
   }],
 
-  ['nave a caminho da geoestacionária: o simulador põe na órbita do perfil', () => com({ preset: 'geo' }, async (s, c) => {
+  ['nave a caminho da geoestacionária: o simulador põe na órbita do perfil', () => com({ preset: 'geo', sim: ['--in-orbit'] }, async (s, c) => {
     c.send({ cmd: 'config_set', patch: { profile: c.last.hello.presets.find((p) => p.id === 'geo').profile, site: SITE } })
     await c.until(() => c.last.orbit?.onboard && c.t.sat?.look, 20_000, 'órbita pelo rádio')
     verdade(c.t.sat.alt_km > 30_000 && c.t.sat.look.el > 30, JSON.stringify(c.t.sat))
+  })],
+
+  ['cenário: da rampa à órbita da Lua, com relógio próprio, e depois outro cenário', async () => {
+    const s = await pilha({ sim: ['--scenario', 'lua'] })
+    try {
+      const c = await s.cliente()
+      const sim = (x) => c.send({ cmd: 'sim', do: x })
+      await c.until(() => c.last.sim?.sim?.mission && c.last.station.site?.lat === -2.3733 && c.last.station.launch.count_s === 60 && c.last.ascent?.climb, 15_000, 'cenário aplicado e subida prevista')
+      const m = () => c.last.sim.sim.mission
+      verdade(c.last.ascent.climb.ok && c.last.ascent.climb.drops.length === 2 && Math.abs(c.last.ascent.window - m().window) < 1000, 'a ponte e o simulador discordam da hora de lançar')
+      verdade(c.t.t < m().window && m().window - c.t.t < 700_000, 'relógio da rampa')
+      igual(c.t.kind, 'launcher', 'tipo')
+      c.send({ cmd: 'config_set', patch: { launch: { ...c.last.station.launch, count_s: 14 } } })
+      await c.until(() => c.last.station.launch.count_s === 14, 3_000, 'contagem curta')
+      c.last.station.launch.checklist.forEach((_, index) => c.send({ cmd: 'check', index, done: true }))
+      c.last.station.launch.polls.forEach((who) => c.send({ cmd: 'vote', who, go: true }))
+      igual((await c.uplink('Arm')).result, 'Ok', 'armar')
+      await c.until(() => c.t.armed, 3_000, 'armado')
+      c.send({ cmd: 'count_start' })
+      await c.until(() => c.events.includes('Liftoff'), 30_000, 'decolagem')
+      verdade(Math.abs(c.t.t - m().window) < 60_000, 'decolou fora da janela')
+      sim({ speed: 60 })
+      await c.until(() => c.events.includes('Separation') && c.ev.some((e) => e.code === 'Orbit' && e.body === 'earth'), 60_000, 'órbita da Terra')
+      igual(c.events.filter((e) => ['Liftoff', 'Burnout', 'StageIgnition', 'Fairing', 'Separation'].includes(e)).sort(), ['Burnout', 'Burnout', 'Fairing', 'Liftoff', 'Separation', 'StageIgnition'], 'subida')
+      await c.until(() => c.last.flights.flights.at(-1)?.outcome === 'orbit', 5_000, 'diário')
+      await c.until(() => c.last.station.profile.space.plan?.nodes.length > 0, 20_000, 'plano do piloto automático')
+      sim({ speed: 0 })
+      sim({ pause: true })
+      await c.until(() => c.last.sim.sim.paused, 3_000, 'pausa')
+      const parado = c.t.t
+      await sleep(1500)
+      verdade(c.t.t === parado && c.t.connected, 'o relógio devia parar sem perder o sinal')
+      sim({ pause: false })
+      const fim = Date.now() + 120_000
+      while (!c.ev.some((e) => e.code === 'Orbit' && e.body === 'moon')) {
+        verdade(Date.now() < fim && m().status !== 'failed', `não chegou: ${JSON.stringify(m())} ${c.events}`)
+        sim('skip')
+        await sleep(700)
+      }
+      verdade(c.ev.some((e) => e.code === 'Influence' && e.body === 'moon') && c.events.filter((e) => e === 'BurnStart').length >= 2, 'queimas e esfera de influência')
+      await c.until(() => c.t.sat?.body === 'moon' && c.t.sat.height < 300 && c.last.flights.flights.at(-1).outcome === 'arrived', 20_000, 'em volta da Lua')
+      igual(c.last.flights.flights.length, 1, 'um voo só no diário')
+      verdade(c.t.t_flight > 3 * 86_400, `T+${c.t.t_flight}`)
+      sim({ restart: 'primeiro' })
+      await c.until(() => c.last.station.site.lat === -15.875 && c.t.kind === 'rocket' && c.t.state === 'Ground' && !c.t.t_flight, 15_000, 'outro cenário')
+      s.veiculo.kill()
+      await c.until(() => c.last.sim.sim === null && c.last.station.site === null, 15_000, 'a configuração de verdade devia voltar')
+    } finally { s.stop() }
+  }],
+
+  ['treino: quem mexe no plano assume a nave', () => com({ preset: 'lua', sim: ['--in-orbit', '--time-scale', '1'] }, async (s, c) => {
+    c.send({ cmd: 'config_set', patch: { profile: c.last.hello.presets.find((p) => p.id === 'lua').profile, site: SITE } })
+    await c.until(() => c.last.station.profile.kind === 'spacecraft' && c.last.sim?.sim?.mission?.autopilot && c.t.sat?.r, 10_000, 'piloto automático')
+    const { r, v } = c.t.sat
+    const p = c.last.station.profile
+    const nodes = [{ t: c.t.t + 400_000, dv: [100, 0, 0] }]
+    c.send({ cmd: 'config_set', patch: { profile: { ...p, space: { ...p.space, plan: { t0: c.t.t, r, v, nodes } } } } })
+    await c.until(() => !c.last.sim.sim.mission.autopilot && c.last.sim.sim.mission.next, 5_000, 'comando com a estação')
+    c.send({ cmd: 'sim', do: { speed: 60 } })
+    await c.until(() => c.events.includes('BurnStart') && c.events.includes('BurnEnd'), 40_000, 'queima')
+    await c.until(() => Math.abs(c.t.sat.rel_speed - Math.hypot(...v) - 0.1) < 0.03, 5_000, 'mais 100 m/s')
+    c.send({ cmd: 'sim', do: { autopilot: true } })
+    await c.until(() => c.last.sim.sim.mission.autopilot, 3_000, 'piloto de volta')
   })],
 
   ['rastreador GPS simples (NMEA) aparece no mapa', async () => {

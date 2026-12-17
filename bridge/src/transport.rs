@@ -77,6 +77,14 @@ impl Transport {
         }
     }
 
+    /// Quem fala do outro lado está nesta máquina?
+    pub fn local(&self) -> bool {
+        match self {
+            Transport::Udp { peer, .. } => peer.lock().unwrap().is_some_and(|p| p.ip().is_loopback()),
+            Transport::Stream { .. } => false,
+        }
+    }
+
     pub fn write(&self, data: &[u8]) -> io::Result<()> {
         match self {
             Transport::Udp { sock, peer, .. } => match *peer.lock().unwrap() {

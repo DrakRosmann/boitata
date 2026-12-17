@@ -54,10 +54,14 @@ pub enum LinkConfig {
         /// "meu" (o perfil da estação) ou um pronto: modelo, alta_potencia, universitario,
         /// sondagem, balao ou nave.
         preset: String,
-        /// Aceleração do tempo da simulação (1 a 60).
+        /// Cenário pronto: traz o veículo, o lugar, o vento e as falhas dele.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scenario: Option<String>,
+        /// Segundos simulados por segundo, até 10 dias; 0 = automática.
         #[serde(default)]
         time_scale: Option<f64>,
-        /// Falhas para treinar: ignition, drogue, main, baro, gps, continuity ou radio.
+        /// Falhas para treinar: ignition, drogue, main, baro, gps, continuity, radio, reset,
+        /// engine, second_stage ou burn.
         #[serde(default)]
         fail: Option<Vec<String>>,
     },
@@ -104,7 +108,11 @@ fn one_of(what: &str, list: &[&'static str], v: &str) -> Result<String, String> 
 const PRESETS: [&str; 15] = [
     "iniciante", "modelo", "alta_potencia", "dois_estagios", "universitario", "sondagem_leve", "sondagem", "balao", "nave", "observacao", "geo", "lua", "lua_passagem", "marte", "venus",
 ];
-const FAILS: [&str; 8] = ["ignition", "drogue", "main", "baro", "gps", "continuity", "radio", "reset"];
+const FAILS: [&str; 11] = ["ignition", "drogue", "main", "baro", "gps", "continuity", "radio", "reset", "engine", "second_stage", "burn"];
+const SCENARIOS: [&str; 21] = [
+    "primeiro", "competicao", "vento", "dois_estagios", "sondagem", "sem_piloto", "sem_radio", "reinicio", "nao_acende", "surpresa", "balao", "balao_jato", "cubesat", "observacao", "motor_a_menos", "geo",
+    "lua_passagem", "lua", "lua_falha", "marte", "venus",
+];
 
 /// Argumentos do veículo simulado. `profile`: arquivo com o perfil da estação ("meu").
 fn sim_args(preset: &str, time_scale: Option<f64>, fail: &[String], profile: Option<String>, site: Option<(f64, f64, f64)>) -> Result<Vec<String>, String> {
@@ -116,7 +124,7 @@ fn sim_args(preset: &str, time_scale: Option<f64>, fail: &[String], profile: Opt
         _ => args.extend(["--preset".into(), one_of("veículo", &PRESETS, preset)?]),
     }
     if let Some(t) = time_scale {
-        if !(1.0..=60.0).contains(&t) {
+        if t != 0.0 && !(1.0..=864_000.0).contains(&t) {
             return Err(format!("aceleração do simulador inválida: {t}"));
         }
         args.extend(["--time-scale".into(), t.to_string()]);
@@ -128,6 +136,10 @@ fn sim_args(preset: &str, time_scale: Option<f64>, fail: &[String], profile: Opt
         args.extend([format!("--lat={lat}"), format!("--lon={lon}"), format!("--elev={elev}")]);
     }
     Ok(args)
+}
+
+fn scenario_args(id: &str) -> Result<Vec<String>, String> {
+    Ok(vec!["--link".into(), format!("udpout:127.0.0.1:{}", port("BOITATA_SIM_PORT", DEFAULT_SIM_PORT)), "--scenario".into(), one_of("cenário", &SCENARIOS, id)?])
 }
 
 /// Aceita "host:porta" ou só "porta" (escuta em todas as interfaces).
@@ -385,7 +397,7 @@ fn start_link(app: tauri::AppHandle, sup: State<'_, Supervisor>, config: LinkCon
     capture(&sup.log, "", bridge.stderr.take().unwrap());
     let mut stdin = vec![bridge.stdin.take().unwrap()];
 
-    let sim = if let LinkConfig::Simulator { preset, time_scale, fail } = &config {
+    let sim = if let LinkConfig::Simulator { preset, scenario, time_scale, fail } = &config {
         // O veículo simulado nasce com a chave e no local que a estação já usa.
         let saved: serde_json::Value = std::fs::read(&real).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let s = &saved["site"];
@@ -393,7 +405,11 @@ fn start_link(app: tauri::AppHandle, sup: State<'_, Supervisor>, config: LinkCon
         let profile = data.join("perfil-simulador.json");
         let mine = saved["profile"].is_object() && std::fs::write(&profile, saved["profile"].to_string()).is_ok();
         let key = saved["key"].as_str().unwrap_or("").to_string();
-        let args = match sim_args(preset, *time_scale, fail.as_deref().unwrap_or(&[]), mine.then(|| profile.to_string_lossy().into_owned()), site) {
+        let args = match scenario {
+            Some(s) => scenario_args(s),
+            None => sim_args(preset, *time_scale, fail.as_deref().unwrap_or(&[]), mine.then(|| profile.to_string_lossy().into_owned()), site),
+        };
+        let args = match args {
             Ok(a) => a,
             Err(e) => {
                 let _ = bridge.kill();
@@ -459,7 +475,7 @@ mod tests {
 
     #[test]
     fn urls_da_ponte() {
-        let sim = LinkConfig::Simulator { preset: "modelo".into(), time_scale: None, fail: None };
+        let sim = LinkConfig::Simulator { preset: "modelo".into(), scenario: None, time_scale: None, fail: None };
         assert_eq!(sim.url().unwrap(), "udpin:127.0.0.1:14650");
         assert_eq!(LinkConfig::Serial { port: "/dev/ttyUSB0".into(), baud: 57600 }.url().unwrap(), "serial:/dev/ttyUSB0:57600");
         assert_eq!(LinkConfig::Serial { port: "COM3".into(), baud: 115200 }.url().unwrap(), "serial:COM3:115200");
@@ -483,7 +499,7 @@ mod tests {
         let c: LinkConfig = serde_json::from_str(r#"{"kind":"serial","port":"/dev/ttyACM0","baud":921600}"#).unwrap();
         assert_eq!(c, LinkConfig::Serial { port: "/dev/ttyACM0".into(), baud: 921600 });
         let c: LinkConfig = serde_json::from_str(r#"{"kind":"simulator","preset":"balao","time_scale":10,"fail":["gps"]}"#).unwrap();
-        assert_eq!(c, LinkConfig::Simulator { preset: "balao".into(), time_scale: Some(10.0), fail: Some(vec!["gps".into()]) });
+        assert_eq!(c, LinkConfig::Simulator { preset: "balao".into(), scenario: None, time_scale: Some(10.0), fail: Some(vec!["gps".into()]) });
     }
 
     #[test]
@@ -493,7 +509,9 @@ mod tests {
         assert_eq!(sim_args("meu", None, &[], Some("/a b/p.json".into()), None).unwrap()[2..], ["--profile-file=/a b/p.json"]);
         assert_eq!(sim_args("meu", None, &[], None, None).unwrap()[2..], ["--preset", "alta_potencia"]);
         assert!(sim_args("nave --link x", None, &[], None, None).is_err());
-        assert!(sim_args("modelo", Some(1000.0), &[], None, None).is_err());
+        assert!(sim_args("modelo", Some(1e6), &[], None, None).is_err() && sim_args("lua", Some(0.0), &[], None, None).is_ok());
+        assert_eq!(scenario_args("lua").unwrap()[2..], ["--scenario", "lua"]);
+        assert!(scenario_args("lua --link x").is_err());
         assert!(sim_args("modelo", None, &["tudo".into()], None, None).is_err());
     }
 

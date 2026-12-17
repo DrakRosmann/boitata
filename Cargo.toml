@@ -6,3 +6,7 @@ exclude = ["onboard/firmware", "desktop/src-tauri"]
 
 [profile.release]
 debug = 1
+
+# As contas de trajetória dos testes levariam minutos sem otimização nenhuma.
+[profile.dev]
+opt-level = 1

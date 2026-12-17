@@ -599,3 +599,14 @@ textarea.lines { resize: vertical; line-height: 1.6; display: block; }
 .map.orbit { background: #07090d; }
 
 .rp:empty { display: none }
+
+.pill.sim { background: rgba(245, 180, 58, 0.16); border-color: rgba(245, 180, 58, 0.55); font-variant-numeric: tabular-nums; } .pill.sim.paused { background: var(--amber); color: #1b1d21; } .tb.simplay { padding: 0 8px; }
+.simpanel { width: 350px; max-height: calc(100vh - 70px); overflow: auto; padding: 14px; } .simpanel.wide { width: min(760px, calc(100vw - 16px)); }
+.simpanel h4 { margin: 0 0 6px; font-size: 15px; font-weight: 500; display: flex; align-items: center; } .simpanel .sub { margin: 12px 0 6px; } .simpanel .vals { margin: 8px -14px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.simpanel .seg { flex-wrap: wrap; width: 100%; } .simpanel .seg button { flex: 1 0 auto; padding: 6px 8px; font-size: 12px; } .simpanel .brow { margin-top: 10px; } .simpanel .foot { border-top: 1px solid var(--line); padding-top: 12px; } .simpanel .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.simpanel .tog { display: flex; align-items: center; gap: 8px; font-size: 12.5px; margin-top: 8px; } .simpanel .grid2 { margin-top: 12px; }
+.scen .sub { margin: 14px 0 6px; } .scen .cx-kinds { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); } .scen .cx-kind { gap: 3px; padding: 10px 12px; } .scen .cx-kind small { color: var(--muted); font-size: 10.5px; }
+.cx-fields > .scen { max-height: min(46vh, 430px); overflow: auto; margin: 0 -6px; padding: 0 6px; }
+@media (max-width: 760px) { .simpanel { left: 8px !important; right: 8px !important; width: auto; } .pill.sim { display: flex; } }
+.val b.when { font-size: 14.5px; line-height: 1.75; white-space: nowrap; }
+@media (max-width: 1180px) { .simn { display: none; } }

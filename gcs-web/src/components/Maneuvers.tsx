@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import * as A from '../lib/astro'
 import { download } from '../lib/export'
-import { clock, dateTime, fmtDuration } from '../lib/format'
+import { clock, dateTime, fmtDuration, until } from '../lib/format'
 import { num, t as tr } from '../lib/i18n'
 import { BODY_NAME, MISSION } from '../lib/labels'
 import { fmtKm } from '../lib/units'
@@ -17,16 +17,15 @@ import { Porkchop } from './Porkchop'
 const { DAY, norm } = A
 const last = <T,>(a: T[]) => a[a.length - 1]
 const total = () => mission.nodes.reduce((m, n) => m + norm(n.dv), 0)
-/** Quanto falta, curto: 12 min, 3 h 05 min, 41 d. */
-const until = (ms: number) => (Math.abs(ms) > 2 * DAY ? `${num(ms / DAY, 1)} d` : fmtDuration(Math.abs(ms) / 1000))
 
 export function ManeuverPanel() {
-  useChannels('mission', 'station', 'conn')
+  useChannels('mission', 'station', 'conn', 'sim')
   const sp = station.station?.profile.space
   if (!sp) return null
   if (!mission.ready) return <div className="db"><p className="hint">{tr('Sem órbita de partida. Escolha uma nave em Planejar ou busque um TLE em Rastrear.')}</p></div>
   return (
     <>
+      {station.sim?.mission?.autopilot && <p className="hint pad">{tr('O piloto automático do simulador cuida das queimas. Se você mexer nelas, ele sai e a nave segue o seu plano.')}</p>}
       <div className="db first">
         <label className="nf"><span>{tr('Destino')}</span>
           <select value={sp.mission} onChange={(e) => setSpace({ mission: e.target.value as Mission })}>{Object.entries(MISSION).map(([k, v]) => <option key={k} value={k}>{tr(v)}</option>)}</select></label>
@@ -153,7 +152,7 @@ function NodeList() {
 
 /** Painel direito: a queima escolhida, a órbita que fica e o propelente. */
 export function ManeuverDetails() {
-  useChannels('mission', 'telemetry', 'station')
+  useChannels('mission', 'telemetry', 'station', 'sim')
   const sp = station.station?.profile.space
   const tj = mission.traj
   const burns = mission.nodes.map((n) => norm(n.dv)), key = burns.join()
@@ -165,11 +164,15 @@ export function ManeuverDetails() {
   const end = last(tj.legs), shown = info ? { el: info.after, body: info.body } : { el: end.start, body: end.body }
   const drift = mission.drift
   const short = b.spent.find((s) => s.short > 0)
+  // No simulador o tanque é o de agora, não o da partida.
+  const sim = station.sim?.mission, live = sim && sim.status !== 'pad' && sim.status !== 'climb'
+  const ahead = mission.nodes.reduce((m, n) => (n.t > mission.now ? m + norm(n.dv) : m), 0)
+  const left = live ? sim.dv - ahead : b.left
   return (
     <div className="rp-b">
       {drift !== null && drift > 100 && <div className="pw warn"><b aria-hidden="true">!</b><span>{tr('A nave está a {d} de onde o plano previa.', { d: fmtKm(drift) })} <button className="btn" onClick={() => mission.rebase()}>{tr('Refazer a partir de agora')}</button></span></div>}
       {i >= 0 && <NodeCard key={mission.sel} i={i} info={info} spent={b.spent[i]} />}
-      <div className="rp-h static">{info ? tr('Órbita depois da queima {n}', { n: i + 1 }) : mission.nodes.length ? tr('Órbita final') : tr('Órbita atual')}<span className="sp" /><span className="tag">{BODY_NAME[shown.body]}</span></div>
+      <div className="rp-h static">{info ? tr('Órbita depois da queima {n}', { n: i + 1 }) : mission.nodes.length ? tr('Órbita final') : station.orbit?.planned ? tr('Órbita de partida') : tr('Órbita atual')}<span className="sp" /><span className="tag">{BODY_NAME[shown.body]}</span></div>
       <div className="vals">
         <Stat k={tr('Ponto mais baixo')} v={fmtKm(shown.el.pe)} cls={shown.el.pe < A.BODY[shown.body].air ? 'crit' : ''} /><Stat k={tr('Ponto mais alto')} v={shown.el.e < 1 ? fmtKm(shown.el.ap) : tr('escapa')} />
         {shown.body === 'earth' && shown.el.e < 1 ? <Stat k={tr('Inclinação da órbita')} v={num(shown.el.inc, 2)} u="°" /> : <Stat k={tr('Excentricidade')} v={num(shown.el.e, 3)} />}
@@ -182,8 +185,9 @@ export function ManeuverDetails() {
       <div className="rp-h static">{tr('Propelente')}</div>
       {sp.stages.length ? (
         <>
-          <div className="vals"><Stat k={tr('Δv do plano')} v={num(total(), 0)} u="m/s" /><Stat k={tr('Δv que sobra')} v={num(b.left, 0)} u={tr('de {t} m/s', { t: num(b.total, 0) })} cls={short ? 'crit' : ''} /></div>
-          {short && <div className="pw crit"><b aria-hidden="true">✕</b><span>{tr('Falta propelente: a queima {n} fica devendo {v} m/s.', { n: b.spent.indexOf(short) + 1, v: num(short.short, 0) })}</span></div>}
+          <div className="vals"><Stat k={tr('Δv do plano')} v={num(live ? ahead : total(), 0)} u="m/s" /><Stat k={tr('Δv que sobra')} v={num(Math.max(0, left), 0)} u={tr('de {t} m/s', { t: num(b.total, 0) })} cls={live ? (left < 0 ? 'crit' : '') : short ? 'crit' : ''} /></div>
+          {live && left < 0 && <div className="pw crit"><b aria-hidden="true">✕</b><span>{tr('Falta propelente para o plano: {v} m/s.', { v: num(-left, 0) })}</span></div>}
+          {short && !live && <div className="pw crit"><b aria-hidden="true">✕</b><span>{tr('Falta propelente: a queima {n} fica devendo {v} m/s.', { n: b.spent.indexOf(short) + 1, v: num(short.short, 0) })}</span></div>}
         </>
       ) : <div className="db"><div className="kv"><span>{tr('Δv do plano')}</span><b>{num(total(), 0)} m/s</b></div><p className="hint">{tr('Informe a massa e os motores da nave em Planejar para saber se o propelente dá.')}</p></div>}
       {mission.nodes.length > 0 && <div className="db"><button className="btn" onClick={() => exportBurns(b.spent)}><Icon.download />{tr('Baixar a lista de queimas')}</button></div>}

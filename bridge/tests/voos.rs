@@ -1,6 +1,7 @@
 //! Voos completos: a física alimenta os sensores e o computador de voo, o mesmo da placa,
 //! decide quando abrir os paraquedas.
 
+use boitata_bridge::mission::Status;
 use boitata_bridge::planner::Site;
 use boitata_bridge::profile::presets;
 use boitata_bridge::simulator::{Board, Config, Fail, Sim};
@@ -28,7 +29,7 @@ struct Voo {
 impl Voo {
     fn new(preset: &str, fail: &[Fail]) -> Voo {
         let p = presets().into_iter().find(|p| p.0 == preset).unwrap().1;
-        let cfg = Config { site: SITE, wind: (90.0, 4.0), rail: (4.0, 90.0), fail: fail.to_vec(), no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5 };
+        let cfg = Config { site: SITE, wind: (90.0, 4.0), rail: (4.0, 90.0), fail: fail.to_vec(), no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: preset == "nave", date: None };
         let placa = Board::new(&p, DEFAULT_KEY, 1);
         let sessao = placa.fc.status().session;
         let mut v = Voo { sim: Sim::new(cfg, p).unwrap(), placa, sessao, tx: TxQueue::new(), counter: 0, eventos: vec![], vistos: vec![], apogeu: 0.0, pouso_v: 0.0 };
@@ -242,4 +243,72 @@ fn gravacao_de_bordo_tem_o_voo_inteiro() {
         println!("{id} {fail:?}: {} quadros, {:.0}% da memória", voos[0].len(), v.placa.memory_used() * 100.0);
         assert!(v.placa.memory_used() < 0.9, "{id}: {:.0}% da memória", v.placa.memory_used() * 100.0);
     }
+}
+
+/// Missão espacial inteira, da rampa ao destino, com a placa olhando.
+fn missao(cenario: &str) -> (Vec<EventCode>, Board, Sim) {
+    let s = boitata_bridge::scenario::find(cenario).unwrap();
+    let p = s.profile();
+    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, date: Some(1_797_422_400_000.0) };
+    let mut placa = Board::new(&p, DEFAULT_KEY, 1);
+    let mut sim = Sim::new(cfg, p).unwrap();
+    sim.set_fails(s.fails);
+    sim.mission_mut().unwrap().sync = true;
+    let mut tx = TxQueue::new();
+    let mut eventos: Vec<(u8, EventCode)> = vec![];
+    let mut armado = false;
+    for i in 0..5_000_000 {
+        let m = sim.mission().unwrap();
+        if matches!(m.status, Status::Done | Status::Failed) {
+            break;
+        }
+        let dt = if !m.separated() { 0.01 } else if m.burning() { 2.0 } else { m.jump().clamp(0.05, 2e6) };
+        placa.step(&mut sim, dt, &mut tx);
+        if !armado && i > 500 {
+            armado = true;
+            let c = Command { cmd: Cmd::Arm as u8, counter: 1, args: Default::default() };
+            let session = placa.fc.status().session;
+            placa.fc.command(&Packet::new(true, TC_VEHICLE, 0, &c.encode(&DEFAULT_KEY, TC_VEHICLE, session)).unwrap(), &mut tx);
+        }
+        while let Some(p) = tx.pop_front() {
+            if p.apid == msg::TM_VEHICLE | msg::id::EVENT {
+                let e = Event::decode(&p.payload).unwrap();
+                if !eventos.iter().rev().take(20).any(|x| x.0 == e.n) {
+                    eventos.push((e.n, EventCode::from_u8(e.code).unwrap()));
+                }
+            }
+        }
+    }
+    (eventos.into_iter().map(|e| e.1).collect(), placa, sim)
+}
+
+#[test]
+fn missoes_espaciais_do_chao_ao_destino() {
+    use EventCode::*;
+    for s in boitata_bridge::scenario::scenarios().iter().filter(|s| s.group == "espaco") {
+        let (ev, placa, sim) = missao(s.id);
+        let queimas = ev.iter().filter(|e| **e == BurnStart).count();
+        println!("{}: {:?}, {queimas} queimas, {:.1} dias, {ev:?}", s.id, sim.mission().unwrap().status, sim.t() / 86_400.0);
+        assert_eq!(sim.mission().unwrap().status, Status::Done, "{}", s.id);
+        assert!(placa.fc.craft());
+        let subida: Vec<_> = ev.iter().filter(|e| matches!(e, Armed | Liftoff | Burnout | StageIgnition | Fairing | Separation)).copied().collect();
+        assert_eq!(subida.iter().filter(|e| **e != Fairing).copied().collect::<Vec<_>>(), [Armed, Liftoff, Burnout, StageIgnition, Burnout, Separation], "{}", s.id);
+        assert!(subida.contains(&Fairing));
+        assert_eq!(queimas, ev.iter().filter(|e| **e == BurnEnd).count(), "{}", s.id);
+        assert_eq!(queimas > 0, !matches!(s.id, "cubesat" | "observacao" | "motor_a_menos"), "{}", s.id);
+    }
+}
+
+#[test]
+fn segundo_estagio_que_nao_acende_perde_a_missao() {
+    let s = boitata_bridge::scenario::find("lua").unwrap();
+    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, date: None };
+    let mut sim = Sim::new(cfg, s.profile()).unwrap();
+    sim.set_fails(vec![Fail::SecondStage]);
+    sim.mission_mut().unwrap().ignite();
+    for _ in 0..200_000 {
+        sim.step(0.01);
+    }
+    assert_eq!(sim.mission().unwrap().status, Status::Failed);
+    assert!(sim.truth().0.abs() < 2000.0);
 }

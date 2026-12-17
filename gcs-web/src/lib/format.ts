@@ -24,6 +24,11 @@ export const fmtDuration = (s: number) =>
   s >= 3600 ? `${Math.floor(s / 3600)} h ${p2(Math.floor((s % 3600) / 60))} min`
     : s >= 60 ? `${Math.floor(s / 60)} min ${p2(Math.floor(s % 60))} s` : `${num(s, s < 10 ? 1 : 0)} s`
 
+/** Tempo de voo: com casas no começo, depois minutos, horas e dias. */
+export const tPlus = (s: number) => (s < 1000 ? `T+${num(s, s < 100 ? 1 : 0)}` : `T+${until(s * 1000)}`)
+/** Quanto falta, curto: 12 min, 3 h 05 min, 41 d. */
+export const until = (ms: number) => (Math.abs(ms) > 172.8e6 ? `${num(ms / 86.4e6, 1)} d` : fmtDuration(Math.abs(ms) / 1000))
+
 const loc = () => (getLang() === 'pt' ? 'pt-BR' : 'en-GB')
 export const clock = (ms: number) => new Date(ms).toLocaleTimeString(loc(), { hour12: false })
 export const dateTime = (ms: number) => new Date(ms).toLocaleString(loc(), { dateStyle: 'short', timeStyle: 'short' })

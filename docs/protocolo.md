@@ -30,6 +30,8 @@ versões novas acrescentam campos ali.
 | Telemetria | `0x100` + mensagem | `0x200` + mensagem |
 | Telecomando | `0x010` | `0x020` |
 
+O veículo simulado usa mais dois, `0x300` e `0x030`: veja [Controles do simulador](#controles-do-simulador).
+
 ## Telemetria
 
 | Nº | Mensagem | Quando | Campos |
@@ -45,11 +47,12 @@ versões novas acrescentam campos ali.
 | 9 | Caixa | 2 Hz | `t_ms u32, flags u16, batt_mv u16, wind f32, wind_dir u16, gust f32, temp_c f32, humidity u8, pressure f32, fired_ms u32, session u32` |
 | 10 | Memória | 5 s, no chão | `total u16, used u16, active u8`, depois até 16 vezes `n u16, first u16, blocks u16` (voo, primeiro bloco e quantos; tudo em blocos de 512 bytes) |
 | 11 | Trecho da gravação | a pedido | `block u16, part u8 (0 a 7), 64 bytes` |
+| 12 | Trajetória | nave, 4 Hz | `epoch_ms u64, x f64, y f64, z f64, vx f64, vy f64, vz f64, thrust_n f32, prop_kg f32, mass_kg f32, stage u8` (TEME, km e km/s) |
 
 O eixo x do corpo aponta para o nariz. `alt` é a altura sobre a rampa; `alt_msl`, a do GPS. As cópias de um
 evento têm o mesmo `n`.
 
-**class:** 1 foguete, 2 sonda, 3 nave.
+**class:** 1 foguete, 2 sonda, 3 nave, 4 lançador com uma nave em cima (depois de solta, os estados são os da nave).
 
 **state:** 0 ligando, 1 no chão, 2 armado, 3 motor queimando, 4 subida livre, 5 depois do apogeu, 6 no piloto,
 7 no principal, 8 pousado, 10 balão subindo, 11 sonda descendo, 20 estabilizando, 21 modo seguro,
@@ -65,7 +68,8 @@ ignorado (transônico), 7 apitando, 8 chave de fábrica, 9 carga útil ligada.
 **code:** 1 ligou, 2 armou, 3 desarmou, 4 decolagem, 5 fim da queima, 6 separação, 7 estágio aceso,
 8 apogeu, 9 e 10 piloto comandado e confirmado, 11 e 12 principal comandado e confirmado, 13 pouso,
 14 estouro do balão, 15 linha cortada, 16 mudou de modo, 17 bateria fraca, 18 temporizador de reserva,
-19 abertura à mão, 20 modo seguro, 21 reiniciou em voo e continuou (`arg` = fase retomada). Depois de um 21 a
+19 abertura à mão, 20 modo seguro, 21 reiniciou em voo e continuou (`arg` = fase retomada),
+22 coifa solta, 23 nave solta em órbita, 24 e 25 motor da nave aceso e apagado (`arg` = estágio). Depois de um 21 a
 `sessão` muda, mas `t_ms` e `n` continuam de onde estavam.
 
 Exemplo: apogeu (evento 5, sequência 42) aos 18,25 s, com 1680,5 m e −0,25 m/s.
@@ -140,3 +144,13 @@ cada um e pede de novo os que vieram com buraco.
 
 `BOITATA1\n` e depois registros `tempo u64 (µs desde 1970) | direção u8 (0 recebido, 1 enviado) |
 tamanho u16 | bytes crus do rádio`, em big-endian. Um registro cortado no fim é ignorado.
+
+## Controles do simulador
+
+O veículo simulado manda pelo mesmo caminho do rádio o que só existe num treino (`0x300`): a hora do mundo dele, a
+velocidade do tempo, o cenário, as falhas, o vento e, numa missão espacial, o plano do piloto automático. Os botões da
+interface voltam por `0x030`. São JSON em pedaços de até 120 bytes: `mensagem u8, pedaço u8, total u8, texto`. Os
+campos estão em [`simctl.rs`](../bridge/src/simctl.rs).
+
+A ponte só aceita esses pacotes por UDP vindo da própria máquina ou de uma gravação. Por um rádio, são ignorados: nada
+de fora mexe no relógio da estação.

@@ -2,7 +2,7 @@
 
 import type { Mission } from '../types'
 import type { BodyId } from './astro'
-import { t, tk } from './i18n'
+import { getLang, t, tk } from './i18n'
 
 const of = (m: Record<string, string>) => (k: string | null | undefined) => (k ? (m[k] ? t(m[k]) : k) : '—')
 
@@ -16,6 +16,8 @@ export const EVENT: Record<string, string> = {
   Staging: tk('Separação de estágio'), StageIgnition: tk('Ignição do estágio'), Apogee: tk('Apogeu'), DrogueCmd: tk('Comando do piloto'), DrogueOk: tk('Piloto aberto'),
   MainCmd: tk('Comando do principal'), MainOk: tk('Principal aberto'), Landed: tk('Pouso'), Burst: tk('Início da descida'), Cutdown: tk('Linha cortada'),
   ModeChange: tk('Mudança de modo'), LowBattery: tk('Bateria baixa'), BackupTimer: tk('Temporizador de reserva'), ManualDeploy: tk('Abertura à mão'), SafeMode: tk('Entrou em modo seguro'),
+  Fairing: tk('Coifa solta'), Separation: tk('Nave solta em órbita'), BurnStart: tk('Motor da nave aceso'), BurnEnd: tk('Motor da nave apagado'),
+  Influence: tk('Entrou na gravidade de {b}'), Orbit: tk('Em órbita de {b}'), Flyby: tk('Passagem por {b}'), MaxQ: tk('Pressão máxima do ar'), Lost: tk('Não chega à órbita'),
   Resumed: tk('Computador reiniciou em voo e continuou'),
 }
 export const CRITERION: Record<string, string> = {
@@ -56,6 +58,34 @@ export const PARAM: Record<string, string> = {
   PULSE: tk('Duração do pulso de abertura, s'), ARM_TILT: tk('Inclinação máxima para armar, graus'), BATT_LOW: tk('Bateria mínima para armar, V'),
   NAV_HZ: tk('Pacotes de navegação por segundo'), CUT_ALT: tk('Balão: corta a linha nesta altitude, m (0 = só por comando)'), SAFE_SOC: tk('Nave: carga que força o modo seguro, %'),
 }
+export const FAIL_NAME: Record<string, string> = {
+  ignition: tk('Ignitor não acende'), drogue: tk('Piloto não abre'), main: tk('Principal não abre'), baro: tk('Barômetro com defeito'), gps: tk('Sem GPS'), continuity: tk('Sem continuidade'), radio: tk('Rádio some no voo'), reset: tk('Computador reinicia em voo'),
+  engine: tk('Perde um motor na subida'), second_stage: tk('Segundo estágio não acende'), burn: tk('Queima para no meio'),
+}
+/** Nome e explicação de cada cenário de treino. */
+export const SCENARIO: Record<string, [string, string]> = {
+  primeiro: [tk('Primeiro foguete'), tk('Motor C, pouco vento. Para aprender a contagem.')],
+  competicao: [tk('Competição universitária'), tk('3 km de apogeu, dois paraquedas.')],
+  vento: [tk('Dia de vento forte'), tk('8 m/s na rampa: o pouso vai longe. Vale lançar?')],
+  dois_estagios: [tk('Dois estágios'), tk('O segundo motor acende no ar.')],
+  sondagem: [tk('Foguete de sondagem'), tk('Sai da atmosfera e volta, lançado do litoral.')],
+  sem_piloto: [tk('O piloto não abre'), tk('Decida quando abrir o principal à mão.')],
+  sem_radio: [tk('O rádio some'), tk('Sem sinal na subida. O que fazer enquanto não volta?')],
+  reinicio: [tk('O computador reinicia'), tk('No meio da subida, o computador de bordo apaga e volta.')],
+  nao_acende: [tk('O motor não acende'), tk('Falha de ignição: espere o tempo certo antes de chegar perto.')],
+  surpresa: [tk('Falha surpresa'), tk('Alguma coisa dá errado, e você descobre na hora.')],
+  balao: [tk('Balão a 30 km'), tk('Sobe por uma hora e meia, estoura e desce de paraquedas.')],
+  balao_jato: [tk('Balão na corrente de jato'), tk('O vento de altitude leva a carga para muito longe.')],
+  cubesat: [tk('CubeSat em órbita baixa'), tk('Lançador leve, da rampa à órbita em minutos.')],
+  observacao: [tk('Satélite de observação'), tk('Órbita que passa sempre na mesma hora do dia.')],
+  motor_a_menos: [tk('Um motor a menos'), tk('O lançador perde um motor na subida. Chega à órbita?')],
+  geo: [tk('Órbita geoestacionária'), tk('Do lançamento perto do equador a 35 786 km de altura.')],
+  lua_passagem: [tk('Volta em torno da Lua'), tk('Passa por trás da Lua, sem frear, e segue.')],
+  lua: [tk('Missão à Lua'), tk('Do lançamento à órbita da Lua, quatro dias de viagem.')],
+  lua_falha: [tk('Missão à Lua com falha'), tk('A queima de partida para no meio. Dá para salvar?')],
+  marte: [tk('Missão a Marte'), tk('Espera a janela, viaja meses e freia para ficar em órbita.')],
+  venus: [tk('Missão a Vênus'), tk('Viagem para dentro do sistema solar, até ficar em órbita.')],
+}
 export const PRESET: Record<string, string> = {
   modelo: tk('Modelo pequeno (motor C)'), alta_potencia: tk('Alta potência (K)'), universitario: tk('Foguete universitário de 3 km'), sondagem: tk('Foguete de sondagem, 2 estágios'),
   balao: tk('Sonda em balão, 30 km'), nave: tk('CubeSat em órbita baixa'),
@@ -68,7 +98,16 @@ export const BODY_NAME: Record<BodyId, string> = { earth: t('Terra'), moon: t('L
 export const MISSION: Record<Mission, string> = { earth: tk('Órbita da Terra'), geo: tk('Geoestacionária'), moon: tk('Lua'), mars: tk('Marte'), venus: tk('Vênus') }
 
 export const stateName = of(STATE)
-export const eventName = of(EVENT)
+const ART: Record<BodyId, string> = { earth: 'da Terra', moon: 'da Lua', sun: 'do Sol', mars: 'de Marte', venus: 'de Vênus' }
+const BY: Record<BodyId, string> = { earth: 'pela Terra', moon: 'pela Lua', sun: 'pelo Sol', mars: 'por Marte', venus: 'por Vênus' }
+/** Nome do evento; alguns dizem em volta de que astro. */
+export function eventName(code: string | null | undefined, body?: BodyId | null): string {
+  if (!code) return '—'
+  const s = EVENT[code]
+  if (!s || !body || !s.includes('{b}')) return s ? t(s).replace(/ \S+ \{b\}| \{b\}/, '') : code
+  if (getLang() !== 'pt') return t(s, { b: (body === 'moon' || body === 'sun' ? 'the ' : '') + BODY_NAME[body] })
+  return code === 'Flyby' ? `Passagem ${BY[body]}` : s.replace('de {b}', ART[body])
+}
 export const criterionName = of(CRITERION)
 /** Por que a contagem parou: motivo fixo ou o critério que falhou. */
 export const holdReason = (r: string) => (HOLD[r] ? t(HOLD[r]) : CRITERION[r] ? t('critério: {c}', { c: t(CRITERION[r]) }) : r)
@@ -79,4 +118,4 @@ export const presetName = of(PRESET)
 /** Mensagens da ponte que citam um critério ficam com o nome legível. */
 export const bridgeError = (m: string) => m.replace(/critério não atendido: (\w+)/, (_, id: string) => t('critério não atendido: {c}', { c: criterionName(id) }))
 /** Classe de evento para a cor da lista. */
-export const eventLevel = (c: string) => (c === 'LowBattery' || c === 'Resumed' || c === 'BackupTimer' || c === 'SafeMode' || c === 'ManualDeploy' ? 'warn' : c === 'Landed' || c === 'DrogueOk' || c === 'MainOk' || c === 'Liftoff' ? 'ok' : '')
+export const eventLevel = (c: string) => (c === 'LowBattery' || c === 'Resumed' || c === 'BackupTimer' || c === 'SafeMode' || c === 'ManualDeploy' || c === 'Lost' ? 'warn' : c === 'Landed' || c === 'DrogueOk' || c === 'MainOk' || c === 'Liftoff' || c === 'Separation' || c === 'Orbit' ? 'ok' : '')

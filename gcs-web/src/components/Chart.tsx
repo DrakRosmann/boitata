@@ -47,7 +47,9 @@ function nearest(pts: [number, number][], x: number): [number, number] | null {
 
 const M = { l: 48, r: 10, t: 8, b: 20 }
 
-export function Chart({ title, unit, series, marks = [], height = 170, digits = 0, zero = false, span = 1e-6 }: {
+export function Chart({ title, unit, series, marks = [], height = 170, digits = 0, zero = false, span = 1e-6, time = 's' }: {
+  /** Unidade do eixo de baixo. */
+  time?: string
   title: string; unit: string; series: Series[]; marks?: Mark[]; height?: number; digits?: number; zero?: boolean
   /** Menor faixa do eixo: sem ela, o ruído de uma medida parada enche o gráfico. */
   span?: number
@@ -105,7 +107,7 @@ export function Chart({ title, unit, series, marks = [], height = 170, digits = 
               setAt(g.x0 + ((e.clientX - r.left - M.l) / (w - M.l - M.r)) * (g.x1 - g.x0))
             }} onPointerLeave={() => setAt(null)}>
             {yt.map((v) => <g key={v}><line className="gr" x1={M.l} x2={w - M.r} y1={g.Y(v)} y2={g.Y(v)} /><text className="ax" x={M.l - 6} y={g.Y(v) + 3.5} textAnchor="end">{yl(v)}</text></g>)}
-            {ticks(g.x0, g.x1, Math.max(3, Math.floor(w / 80))).map((v) => <text key={v} className="ax" x={g.X(v)} y={height - 5} textAnchor="middle">{num(v, 0)} s</text>)}
+            {ticks(g.x0, g.x1, Math.max(3, Math.floor(w / 80))).map((v) => <text key={v} className="ax" x={g.X(v)} y={height - 5} textAnchor="middle">{num(v, v % 1 ? 1 : 0)} {time}</text>)}
             {marks.filter((m) => m.x >= g.x0 && m.x <= g.x1).map((m, i) => <line key={i} className="mk" x1={g.X(m.x)} x2={g.X(m.x)} y1={M.t} y2={height - M.b} />)}
             {g.paths.map((d, i) => <path key={i} className={`ln s${series[i].slot}`} d={d} />)}
             {tip && <line className="cross" x1={g.X(tip[0])} x2={g.X(tip[0])} y1={M.t} y2={height - M.b} />}
@@ -114,7 +116,7 @@ export function Chart({ title, unit, series, marks = [], height = 170, digits = 
         ) : <div className="nodata">—</div>}
         {tip && (
           <div className="ctip" style={g.X(tip[0]) > w / 2 ? { right: w - g.X(tip[0]) + 10 } : { left: g.X(tip[0]) + 10 }}>
-            <small>{num(tip[0], 1)} s{mark ? ` · ${mark.label}` : ''}</small>
+            <small>{num(tip[0], 1)} {time}{mark ? ` · ${mark.label}` : ''}</small>
             {hover!.map((p, i) => p && <div key={i}>{series.length > 1 && <i className={`key s${series[i].slot}`} />}<b>{num(p[1], digits)}</b> {unit}{series.length > 1 && <small> {series[i].name}</small>}</div>)}
           </div>
         )}

@@ -1,13 +1,14 @@
 // Voo: números grandes, sequência do voo, recuperação e busca.
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Chart } from '../components/Chart'
 import { Confirm, Stat } from '../components/Fields'
 import { Icon } from '../components/Icons'
 import { bearing, distance } from '../lib/geo'
-import { cardinal, fmtDist, fmtDuration, opt } from '../lib/format'
+import { cardinal, fmtDist, fmtDuration, opt, tPlus, until } from '../lib/format'
 import { num, t as tr } from '../lib/i18n'
-import { eventName, stateName } from '../lib/labels'
+import { BODY_NAME, eventName, stateName } from '../lib/labels'
+import { fmtKm } from '../lib/units'
 import { station, useChannels } from '../lib/store'
 
 /** Início do voo no relógio de bordo, s. */
@@ -17,14 +18,25 @@ export const liftoffAt = () => {
 }
 
 export function FlyView() {
-  useChannels('telemetry', 'ui', 'events', 'plan', 'launch')
+  useChannels('telemetry', 'ui', 'events', 'plan', 'launch', 'ascent')
   const t = station.telem
   const s = station.station
   const [open, setOpen] = useState(true)
   const craft = t?.kind === 'spacecraft'
-  const flying = !craft && !!t?.state && !['Boot', 'Ground', 'Armed', 'Landed'].includes(t.state)
+  const launcher = t?.kind === 'launcher'
+  const c = launcher ? station.ascent?.climb : undefined
+  // Solta em órbita: a altura e a velocidade são em relação ao astro que manda ali.
+  const sat = launcher && t && ['Detumble', 'Safe', 'Nominal', 'Science', 'Downlink'].includes(t.state ?? '') ? t.sat : null
+  const up = launcher && t.t_flight !== null && !sat
+  useEffect(() => {
+    if (!up || !station.ascent?.climb) return
+    station.set('follow', false)
+    station.mapApi?.fit(station.ascent.climb.points.map((p) => ({ lat: p[3], lon: p[4] })))
+  }, [up])
+  const flying = !craft && !launcher && !!t?.state && !['Boot', 'Ground', 'Armed', 'Landed'].includes(t.state)
   const fit = () => {
     const pts = [s?.site, t?.lat != null && t.lon != null ? { lat: t.lat, lon: t.lon } : null, t?.landing].filter((p) => !!p)
+    if (c) pts.push(...c.points.map((p) => ({ lat: p[3], lon: p[4] })))
     station.set('follow', false)
     if (pts.length > 1) station.mapApi?.fit(pts)
     else if (pts[0]) station.mapApi?.flyTo(pts[0], 14)
@@ -43,19 +55,26 @@ export function FlyView() {
       </nav>
 
       <div className="hud" role="group" aria-label={tr('Voo')}>
+        {sat ? <>
+          <div><span>{tr('Altura')}</span><b>{fmtKm(sat.height)}</b><small>{BODY_NAME[sat.body]}</small></div>
+          <div><span>{tr('Velocidade')}</span><b>{num(sat.rel_speed, 2)} km/s</b><small /></div>
+          <div className="mid"><span>{stateName(t?.state)}</span><b>{t?.t_flight != null ? `T+${until(t.t_flight * 1000)}` : '—'}</b><small>{s?.profile.name}</small></div>
+        </> : <>
         <div><span>{tr('Altura')}</span><b>{t?.known ? fmtDist(t.alt) : '—'}</b><small>{craft ? '' : `${tr('máx.')} ${fmtDist(Math.max(t?.max_alt ?? 0, t?.alt ?? 0))}`}</small></div>
         <div><span>{tr('Vel. vertical')}</span><b>{t?.known ? `${num(t.vz, 0)} m/s` : '—'}</b><small>{craft ? '' : `${tr('máx.')} ${num(Math.max(t?.max_v ?? 0, t?.vz ?? 0), 0)} m/s`}</small></div>
         <div className="mid"><span>{stateName(t?.state)}</span><b>{t?.t_flight != null ? `T+${fmtDuration(t.t_flight)}` : station.launch && station.launch.phase !== 'idle' ? '…' : '—'}</b><small>{s?.profile.name}</small></div>
         <div><span>Mach</span><b>{opt(t?.mach, 2)}</b><small>{opt(t?.speed, 0)} m/s</small></div>
         <div><span>{tr('Aceleração')}</span><b>{opt(t?.g, 1)} g</b><small>{craft ? '' : `${tr('máx.')} ${num(Math.max(t?.max_g ?? 0, t?.g ?? 0), 1)} g`}</small></div>
+        </>}
       </div>
 
       <aside className={`rp fly ${open ? '' : 'collapsed'}`}>
         <button className="rp-h" onClick={() => setOpen(!open)} aria-expanded={open}>{tr('Acompanhamento')}<span className="sp" /><Icon.chevronUp /></button>
         <div className="rp-b">
           {craft && <div className="db"><p className="hint">{tr('Uma nave em órbita se acompanha na tela Órbita.')}</p><button className="btn on" onClick={() => station.setView('orbit')}>{tr('Abrir Órbita')}</button></div>}
-          {!craft && <Profile />}
-          <Recovery />
+          {sat && <div className="db"><button className="btn on" onClick={() => station.setView('orbit')}><Icon.orbit />{tr('Ver no espaço')}</button></div>}
+          {!craft && !sat && <Profile />}
+          {!launcher && <Recovery />}
           {flying && !t!.tracker && <Emergency />}
           {!craft && <Timeline />}
           {t?.env && <div className="vals">
@@ -74,16 +93,17 @@ export function FlyView() {
 
 /** Altura medida e prevista no mesmo eixo. */
 function Profile() {
-  useChannels('track', 'plan', 'events')
+  useChannels('track', 'plan', 'events', 'ascent')
   const t0 = liftoffAt()
   const n = station.track.length
+  const climb = station.telem?.kind === 'launcher' ? station.ascent?.climb : undefined
   const series = useMemo(() => {
     const real = t0 === null ? [] : station.track.filter((p) => p[0] >= t0 - 1).map((p) => [p[0] - t0, p[3]] as [number, number])
-    const plan = station.plan?.track.map((p) => [p.t, p.alt] as [number, number]) ?? []
+    const plan = climb ? climb.points.map((p) => [p[0], p[1] * 1000] as [number, number]) : station.plan?.track.map((p) => [p.t, p.alt] as [number, number]) ?? []
     return [...(plan.length ? [{ name: tr('previsto'), slot: 2 as const, pts: plan }] : []), { name: tr('medido'), slot: 1 as const, pts: real }]
     // `n` muda a cada ponto novo do trajeto, que é guardado no lugar.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t0, n, station.plan])
+  }, [t0, n, station.plan, climb])
   return <Chart title={tr('Altura')} unit="m" series={series} height={150} zero />
 }
 
@@ -136,15 +156,17 @@ function Emergency() {
 
 function Timeline() {
   const ev = station.events
-  const pl = station.plan
+  const climb = station.telem?.kind === 'launcher' ? station.ascent?.climb : undefined
+  const pl = climb ? climb.marks.map((m) => ({ t: m.t, code: m.code === 'Orbit' ? 'Separation' : m.code, alt: m.alt * 1000 })) : station.plan?.events
   if (!ev.length && !pl) return null
   const seen = new Set(ev.map((e) => e.code))
-  const next = station.launch?.phase === 'flight' || seen.has('Liftoff') ? pl?.events.filter((e) => !seen.has(e.code)) ?? [] : []
+  const past = station.telem?.t_flight ?? 0
+  const next = station.launch?.phase === 'flight' || seen.has('Liftoff') ? pl?.filter((e) => !seen.has(e.code) || (climb && e.t > past + 5)).filter((e) => e.code !== 'MaxQ' || e.t > past) ?? [] : []
   return (
     <div className="db top-line tight">
       <div className="sub">{tr('Sequência')}</div>
-      {ev.map((e) => <div key={`${e.n}-${e.t_ms}`} className="tl"><i className="done" /><span>{eventName(e.code)}{e.code === 'ModeChange' ? `: ${stateName(station.telem?.state)}` : ''}</span><b>{e.t === null ? '' : `T+${num(e.t, 1)}`}</b><b>{e.t === null ? '' : fmtDist(e.alt)}</b></div>)}
-      {!seen.has('Landed') && next.map((e) => <div key={e.code + e.t} className="tl fut"><i /><span>{eventName(e.code)}</span><b>T+{num(e.t, 0)}</b><b>{fmtDist(e.alt)}</b></div>)}
+      {ev.map((e) => <div key={`${e.n}-${e.t_ms}`} className="tl"><i className="done" /><span>{eventName(e.code, e.body)}{e.code === 'ModeChange' ? `: ${stateName(station.telem?.state)}` : ''}</span><b>{e.t === null ? '' : tPlus(e.t)}</b><b>{e.t === null ? '' : fmtDist(e.alt)}</b></div>)}
+      {!seen.has('Landed') && !seen.has('Separation') && next.map((e) => <div key={e.code + e.t} className="tl fut"><i /><span>{eventName(e.code)}</span><b>T+{num(e.t, 0)}</b><b>{fmtDist(e.alt)}</b></div>)}
     </div>
   )
 }

@@ -4,21 +4,21 @@
 import { useEffect, useRef, useState } from 'react'
 import { desktop, FAILS, MINE, savedLink, type FlightLog, type LinkConfig, type PortInfo } from '../lib/desktop'
 import { dateTime } from '../lib/format'
-import { t as tr, tk } from '../lib/i18n'
-import { PRESET } from '../lib/labels'
+import { t as tr } from '../lib/i18n'
+import { FAIL_NAME, PRESET, SCENARIO } from '../lib/labels'
 import { station, useChannels } from '../lib/store'
+import { ScenarioList } from './Scenarios'
+import { speedName } from './SimPanel'
+import list from '../assets/scenarios.json'
 
 type Kind = LinkConfig['kind']
 const KINDS: { kind: Kind; title: string; text: string }[] = [
-  { kind: 'simulator', title: tr('Simulador'), text: tr('Foguete, balão ou nave virtual, para treinar a contagem e testar sem hardware.') },
+  { kind: 'simulator', title: tr('Simulador'), text: tr('Do primeiro foguete à missão a Marte, para treinar sem hardware.') },
   { kind: 'serial', title: tr('Rádio serial'), text: tr('Rádio de telemetria ou receptor LoRa em USB.') },
   { kind: 'udp', title: tr('Rede (UDP)'), text: tr('Receptor que manda os pacotes pela rede.') },
   { kind: 'tcp', title: 'TCP', text: tr('Servidor de telemetria ou TNC em outra máquina.') },
   { kind: 'replay', title: tr('Reproduzir voo'), text: tr('Revê um voo gravado, sem comandar nada.') },
 ]
-const FAIL_NAME: Record<string, string> = {
-  ignition: tk('Ignitor não acende'), drogue: tk('Piloto não abre'), main: tk('Principal não abre'), baro: tk('Barômetro com defeito'), gps: tk('Sem GPS'), continuity: tk('Sem continuidade'), radio: tk('Rádio some no voo'), reset: tk('Computador reinicia em voo'),
-}
 const size = (b: number) => (b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round(b / 1e3)} kB`)
 
 export function ConnectDialog() {
@@ -34,6 +34,8 @@ export function ConnectDialog() {
   const [address, setAddress] = useState(last?.kind === 'tcp' ? last.address : '127.0.0.1:5770')
   const [preset, setPreset] = useState(last?.kind === 'simulator' ? last.preset : MINE)
   const [scale, setScale] = useState(last?.kind === 'simulator' ? last.time_scale ?? 1 : 1)
+  const [scen, setScen] = useState<string | null>(last?.kind === 'simulator' ? (last.scenario ?? null) : 'lua')
+  const [free, setFree] = useState(last?.kind === 'simulator' && !last.scenario)
   const [fail, setFail] = useState<string[]>([])
   const [showLog, setShowLog] = useState(false)
   const logBox = useRef<HTMLPreElement>(null)
@@ -47,14 +49,14 @@ export function ConnectDialog() {
 
   const config = (): LinkConfig => {
     switch (kind) {
-      case 'simulator': return { kind, preset, time_scale: scale > 1 ? scale : undefined, fail: fail.length ? fail : undefined }
+      case 'simulator': return free ? { kind, preset, time_scale: scale !== 1 ? scale : undefined, fail: fail.length ? fail : undefined } : { kind, preset, scenario: scen! }
       case 'serial': return { kind, port, baud }
       case 'udp': return { kind, listen }
       case 'tcp': return { kind, address }
       case 'replay': return { kind, file }
     }
   }
-  const valid = kind === 'serial' ? port.trim() !== '' : kind === 'replay' ? file !== '' : true
+  const valid = kind === 'serial' ? port.trim() !== '' : kind === 'replay' ? file !== '' : kind === 'simulator' ? free || !!scen : true
   const log = station.link?.log ?? []
   return (
     <div className="cx-back" role="dialog" aria-modal="true" aria-labelledby="cx-title">
@@ -66,13 +68,18 @@ export function ConnectDialog() {
         <div className="cx-fields">
           {kind === 'simulator' && (
             <>
-              <div className="cx-row2">
+              <div className="cx-seg" role="group" aria-label={tr('Simulador')}>
+                <button type="button" aria-pressed={!free} className={free ? '' : 'on'} onClick={() => setFree(false)}>{tr('Cenários prontos')}</button>
+                <button type="button" aria-pressed={free} className={free ? 'on' : ''} onClick={() => setFree(true)}>{tr('Montar o meu')}</button>
+              </div>
+              {!free && <ScenarioList list={list} value={scen && SCENARIO[scen] ? scen : null} onPick={setScen} />}
+              {free && <><div className="cx-row2">
                 <label className="field-inline">{tr('Veículo')}<select value={preset} onChange={(e) => setPreset(e.target.value)}><option value={MINE}>{tr('O meu, como está em Planejar')}</option>{Object.entries(PRESET).map(([id, n]) => <option key={id} value={id}>{tr(n)}</option>)}</select></label>
-                <label className="field-inline">{tr('Aceleração do tempo')}<select value={scale} onChange={(e) => setScale(+e.target.value)}>{[1, 2, 5, 10, 20, 60].map((x) => <option key={x} value={x}>{x === 1 ? tr('Tempo real') : `${x}×`}</option>)}</select></label>
+                <label className="field-inline">{tr('Aceleração do tempo')}<select value={scale} onChange={(e) => setScale(+e.target.value)}>{[0, 1, 2, 5, 10, 20, 60, 600, 3600, 86_400].map((x) => <option key={x} value={x}>{x === 0 ? tr('Automática (naves)') : x === 1 ? tr('Tempo real') : speedName(x)}</option>)}</select></label>
               </div>
               <div className="field-inline">{tr('Falhas para treinar')}</div>
-              <div className="brow">{FAILS.map((f) => <button key={f} type="button" aria-pressed={fail.includes(f)} className={`chip ${fail.includes(f) ? 'on' : ''}`} onClick={() => setFail(fail.includes(f) ? fail.filter((x) => x !== f) : [...fail, f])}>{tr(FAIL_NAME[f])}</button>)}</div>
-              <p className="hint">{tr('O veículo simulado roda o mesmo programa do computador de bordo. A física é a de um ponto com arrasto: serve para treinar e testar, não para certificar um projeto. O treino usa uma cópia da sua configuração e um diário à parte.')}</p>
+              <div className="brow">{FAILS.map((f) => <button key={f} type="button" aria-pressed={fail.includes(f)} className={`chip ${fail.includes(f) ? 'on' : ''}`} onClick={() => setFail(fail.includes(f) ? fail.filter((x) => x !== f) : [...fail, f])}>{tr(FAIL_NAME[f])}</button>)}</div></>}
+              <p className="hint">{tr('O veículo simulado roda o mesmo programa do computador de bordo. A física é a de um ponto com arrasto: serve para treinar e testar, não para certificar um projeto. Velocidade, falhas e cenário mudam depois no botão Simulador, no alto da tela. O treino usa uma cópia da sua configuração e um diário à parte.')}</p>
             </>
           )}
           {kind === 'serial' && (

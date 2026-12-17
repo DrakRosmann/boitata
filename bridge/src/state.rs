@@ -1,13 +1,14 @@
 //! O que a estação sabe do veículo agora, e o que dá para concluir daí: distância, para onde
 //! apontar a antena, vento medido e pouso previsto.
 
+use boitata_bridge::astro::{self, Body};
 use boitata_bridge::geo::{self, dist_bearing};
 use boitata_bridge::orbit::{tle_from_orbit, Sat};
 use boitata_bridge::physics::{air, terminal, WindLayer};
 use boitata_bridge::planner::{predict_impact, predict_landing, Site};
 use boitata_bridge::profile::{Kind, Profile};
 use boitata_core::frame::Packet;
-use boitata_core::msg::{self, deploy, flag, id, Ack, Class, Cmd, Env, Event, EventCode, LogInfo, Nav, Orbit, PadStatus, Param, Reason, Space, State, Status};
+use boitata_core::msg::{self, deploy, flag, id, Ack, Class, Cmd, Env, Event, EventCode, LogInfo, Nav, Orbit, PadStatus, Param, Reason, Space, State, Status, Trajectory};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -26,6 +27,9 @@ pub struct EventView {
     pub alt: f32,
     pub vz: f32,
     pub at: u64,
+    /// O astro de que o evento fala (esfera de influência, captura, passagem).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -39,6 +43,8 @@ pub enum News {
     /// O computador de bordo é outro ou reiniciou.
     Session { pad: bool, session: u32 },
     Orbit,
+    /// Entrou numa órbita que fica, ou chegou ao destino.
+    Outcome(&'static str),
     LogInfo(LogInfo),
     LogData(Vec<u8>),
 }
@@ -50,6 +56,12 @@ pub struct Vehicle {
     pub env: Option<Env>,
     pub space: Option<Space>,
     pub orbit: Option<Orbit>,
+    pub trajectory: Option<Trajectory>,
+    /// Instante da decolagem, ms Unix, de quem manda a trajetória com a hora.
+    liftoff_epoch: Option<f64>,
+    /// Astro em volta do qual ela está, e o que já se contou dela lá.
+    body: Option<Body>,
+    told: (bool, bool),
     pub pad: Option<PadStatus>,
     /// Só um rastreador GPS (NMEA), sem computador de bordo da Boitatá.
     pub tracker: bool,
@@ -79,6 +91,7 @@ fn class_name(c: u8) -> Option<&'static str> {
         Class::Rocket => "rocket",
         Class::Probe => "probe",
         Class::Spacecraft => "spacecraft",
+        Class::Launcher => "launcher",
     })
 }
 
@@ -109,11 +122,18 @@ impl Vehicle {
     pub fn in_flight(&self) -> bool {
         self.state().is_some_and(|s| matches!(s, State::Boost | State::Coast | State::Ballistic | State::Drogue | State::Main | State::Ascent | State::Descent))
     }
+    /// Já é nave: nasceu em órbita ou se soltou do lançador.
+    pub fn in_space(&self) -> bool {
+        self.state().is_some_and(|s| s >= State::Detumble)
+    }
     pub fn has(&self, f: u16) -> bool {
         self.status.is_some_and(|s| s.flags & f != 0)
     }
 
     pub fn flight_time(&self) -> Option<f64> {
+        if let (Some(t0), Some(j)) = (self.liftoff_epoch, self.trajectory) {
+            return Some((j.epoch_ms as f64 - t0) / 1000.0);
+        }
         let t0 = self.liftoff_ms?;
         let now = self.landed_ms.or(self.nav.map(|n| n.t_ms))?;
         Some(now.saturating_sub(t0) as f64 / 1000.0)
@@ -217,6 +237,11 @@ impl Vehicle {
                     news.push(News::Orbit);
                 }
             }
+            id::TRAJECTORY => {
+                if let Some(j) = Trajectory::decode(b) {
+                    self.on_trajectory(j, &mut news);
+                }
+            }
             id::LOG_INFO => news.extend(LogInfo::decode(b).map(News::LogInfo)),
             id::LOG_DATA => news.push(News::LogData(b.to_vec())),
             _ => {}
@@ -234,18 +259,33 @@ impl Vehicle {
                 self.drift.clear();
                 self.liftoff_ms = None;
                 self.landed_ms = None;
+                self.liftoff_epoch = None;
             }
-            Some(EventCode::Liftoff) => self.liftoff_ms = Some(e.t_ms),
+            Some(EventCode::Liftoff) => {
+                self.liftoff_ms = Some(e.t_ms);
+                let late = self.nav.map_or(0, |n| n.t_ms.saturating_sub(e.t_ms));
+                self.liftoff_epoch = self.trajectory.map(|j| j.epoch_ms as f64 - late as f64);
+            }
             Some(EventCode::Landed) => self.landed_ms = Some(e.t_ms),
             _ => {}
         }
+        // Longe da Terra, a altura é sobre o astro que manda ali, e não a do GPS.
+        let far = self.body.filter(|b| *b != Body::Earth).zip(self.trajectory).map(|(b, j)| {
+            let s = astro::State { r: [j.x, j.y, j.z], v: [j.vx, j.vy, j.vz] };
+            (b.name(), (astro::norm(astro::relative(&s, b, j.epoch_ms as f64).r) - b.radius()) * 1000.0)
+        });
         let v = EventView {
             n: e.n,
             t_ms: e.t_ms,
-            t: self.liftoff_ms.map(|t0| (e.t_ms as f64 - t0 as f64) / 1000.0),
+            // O relógio de bordo dá a volta em 49 dias: numa viagem longa vale a hora da trajetória.
+            t: match (self.liftoff_epoch, self.trajectory) {
+                (Some(t0), Some(j)) if code != Some(EventCode::Liftoff) && self.in_space() => Some((j.epoch_ms as f64 - t0) / 1000.0),
+                _ => self.liftoff_ms.map(|t0| (e.t_ms as f64 - t0 as f64) / 1000.0),
+            },
+            body: far.map(|f| f.0),
             code: code.map_or_else(|| format!("{}", e.code), |c| c.name().into()),
             arg: e.arg,
-            alt: e.alt,
+            alt: far.map_or(e.alt, |f| f.1 as f32),
             vz: e.vz,
             at: now,
         };
@@ -254,6 +294,52 @@ impl Vehicle {
             self.events.remove(0);
         }
         v
+    }
+
+    /// O que dá para concluir da trajetória: entrou em órbita, mudou de astro, foi capturada, passou.
+    fn on_trajectory(&mut self, j: Trajectory, news: &mut Vec<News>) {
+        let s = astro::State { r: [j.x, j.y, j.z], v: [j.vx, j.vy, j.vz] };
+        self.trajectory = Some(j);
+        if !self.in_space() {
+            self.body = None;
+            return;
+        }
+        let ms = j.epoch_ms as f64;
+        let b = astro::dominant(s.r, ms);
+        let rel = astro::relative(&s, b, ms);
+        let e = astro::elements(&rel, b);
+        let before = self.body.replace(b);
+        if before != Some(b) {
+            self.told = (false, false);
+            if before.is_some() {
+                news.push(self.derived("Influence", b, ms, &rel));
+            }
+        }
+        // Em volta do Sol toda nave a caminho está: não é chegada.
+        let bound = b != Body::Sun && e.e < 1.0 && e.ap < b.soi() && e.pe > b.air();
+        if !self.told.0 && bound && j.thrust_n == 0.0 {
+            self.told.0 = true;
+            // Quem já nasceu em órbita da Terra não acabou de chegar nela.
+            if before.is_some_and(|x| x != b) || b != Body::Earth || self.liftoff_ms.is_some() {
+                news.push(self.derived("Orbit", b, ms, &rel));
+                news.push(News::Outcome(if b == Body::Earth { "orbit" } else { "arrived" }));
+            }
+        }
+        // Passou do ponto mais próximo sem ficar.
+        let away = astro::dot(rel.r, rel.v) > 0.0;
+        if !self.told.1 && away && e.e >= 1.0 && !matches!(b, Body::Earth | Body::Sun) {
+            self.told.1 = true;
+            news.push(self.derived("Flyby", b, ms, &rel));
+            news.push(News::Outcome("arrived"));
+        }
+    }
+
+    fn derived(&mut self, code: &str, b: Body, ms: f64, rel: &astro::State) -> News {
+        let alt = (astro::norm(rel.r) - b.radius()) * 1000.0;
+        let t = self.liftoff_epoch.map(|t0| (ms - t0) / 1000.0);
+        let v = EventView { n: 0, t_ms: self.nav.map_or(0, |n| n.t_ms), t, code: code.into(), arg: 0, alt: alt as f32, vz: 0.0, at: ms as u64, body: Some(b.name()) };
+        self.events.push(v.clone());
+        News::Event(v)
     }
 
     fn on_nav(&mut self, n: Nav, now: u64) {
@@ -270,7 +356,8 @@ impl Vehicle {
         }
         self.sink += (n.vz as f64 - self.sink) * 0.1;
         self.descent_ms = if matches!(st, Some(State::Descent | State::Drogue | State::Main)) { self.descent_ms.or(Some(n.t_ms)) } else { None };
-        if self.liftoff_ms.is_some() || self.in_flight() {
+        // No espaço quem conta é a trajetória, não o rastro no mapa.
+        if (self.liftoff_ms.is_some() || self.in_flight()) && !self.in_space() {
             let t = n.t_ms as f64 / 1000.0;
             // Um ponto por pacote na subida; depois basta 1 por segundo.
             let every = if matches!(st, Some(State::Boost | State::Coast)) { 0.0 } else { 1.0 };
@@ -404,7 +491,11 @@ impl Vehicle {
         free.then(|| predict_impact((lat, lon), n.alt as f64, [n.ve as f64, n.vn as f64, n.vz as f64], mass, cda, site.elev, &self.wind(planned)))
     }
 
+    /// Órbita calculada do estado que a nave manda, ou dos elementos dela.
     pub fn onboard_sat(&self) -> Option<Sat> {
+        if let Some(j) = self.trajectory {
+            return self.in_space().then(|| Sat::from_state("", &astro::State { r: [j.x, j.y, j.z], v: [j.vx, j.vy, j.vz] }, j.epoch_ms as f64, 60.0));
+        }
         let (a, b) = tle_from_orbit(&self.orbit?);
         Sat::from_tle("", &a, &b).ok()
     }
@@ -453,7 +544,7 @@ impl Vehicle {
             "batt": s.batt_mv as f32 / 1000.0, "current": s.batt_ma as f32 / 1000.0, "temp": s.temp_c, "tc_ok": s.tc_ok, "tc_bad": s.tc_bad,
             "max_alt": s.max_alt, "max_v": s.max_vel, "max_g": s.max_acc / 9.80665, "fw": format!("{}.{}.{}", s.fw_major, s.fw_minor, s.fw_patch), "params_crc": s.params_crc,
             "t_ms": n.t_ms, "t_flight": self.flight_time(), "lat": pos.map(|p| p.0), "lon": pos.map(|p| p.1), "alt_msl": n.alt_msl, "alt": n.alt, "vz": n.vz, "vn": n.vn, "ve": n.ve,
-            "speed": speed, "mach": if self.tracker || p.kind == Kind::Spacecraft { Value::Null } else { json!(speed / air(msl).sound) },
+            "speed": speed, "mach": if self.tracker || self.in_space() || msl > 90_000.0 { Value::Null } else { json!(speed / air(msl).sound) },
             "acc": n.acc, "g": n.acc.iter().map(|v| v * v).sum::<f32>().sqrt() / 9.80665, "tilt": n.tilt, "tilt_az": n.tilt_az, "roll_rate": n.roll_rate, "pressure": finite(n.pressure), "sats": n.sats, "fix": n.fix,
             "pos_at": self.last_fix.map(|f| f.3),
             "dist": away.map(|a| a.0), "bearing": away.map(|a| a.1), "look": look.map(|(az, el, r)| json!({"az": az, "el": el, "range": r})),
@@ -461,6 +552,7 @@ impl Vehicle {
             "impact": hit.map(|((la, lo), eta, v)| json!({"lat": la, "lon": lo, "eta": eta, "v": v, "dist": site.map(|s| dist_bearing((s.lat, s.lon), (la, lo)).0)})),
             "loss": if rx + lost > 0 { lost as f64 * 100.0 / (rx + lost) as f64 } else { 0.0 }, "rate": rx as f64 / 5.0, "received": self.received, "lost": self.lost,
             "pad": pad, "env": env, "space": space,
+            "traj": self.trajectory.map(|j| json!({"thrust": j.thrust_n, "prop": j.prop_kg, "mass": j.mass_kg, "stage": j.stage, "speed": astro::norm([j.vx, j.vy, j.vz])})),
         })
     }
 }
