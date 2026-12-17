@@ -485,6 +485,8 @@ pub struct Mission {
     pub station: Option<Station>,
     /// Modo em que estava antes de virar para uma queima.
     before: Option<Pointing>,
+    /// Parando em relação ao porto: refaz a conta a cada passo, porque a nave pode estar girando.
+    halting: bool,
     space: Space,
     brain: Brain,
     order: Option<Order>,
@@ -558,7 +560,7 @@ impl Mission {
         let craft = Craft::new(space);
         let gnc = tumbling(&s, &craft);
         Mission {
-            gnc, station: None, before: None, ascent: None, craft, s, ms, auto: true, status: Status::Cruise, nodes: vec![], origin: (ms, s), rev: 0, thrust: 0.0, nose: unit(s.v), cutoff: false,
+            gnc, station: None, before: None, halting: false, ascent: None, craft, s, ms, auto: true, status: Status::Cruise, nodes: vec![], origin: (ms, s), rev: 0, thrust: 0.0, nose: unit(s.v), cutoff: false,
             space: space.clone(), brain: Brain::new(space), order: None, burning: None, check: ms + 60_000.0, thinking: None, release: 25.0, sync: false, window: ms, from: ms,
         }
     }
@@ -661,6 +663,7 @@ impl Mission {
         self.rev += 1;
     }
     pub fn set_auto(&mut self, on: bool) {
+        self.halting &= !on;
         if on != self.auto {
             self.auto = on;
             self.order = None;
@@ -790,6 +793,11 @@ impl Mission {
                 if self.gnc.push == [0.0; 3] {
                     self.gnc.push = st.guide(&self.s, &self.gnc);
                 }
+            } else if self.halting {
+                self.gnc.push = st.halt(&self.s, &self.gnc);
+                if norm(self.gnc.push) < 1e-3 {
+                    (self.gnc.push, self.halting) = ([0.0; 3], false);
+                }
             }
         }
         let pushing = self.gnc.push != [0.0; 3];
@@ -845,6 +853,9 @@ impl Mission {
         }
         let a = self.around();
         let docked = self.station.as_ref().is_some_and(|s| s.state == Docking::Docked);
+        if !matches!(g, Guide::Point(_) | Guide::Turn { .. } | Guide::Spin { .. }) {
+            self.halting = false;
+        }
         // Com as mãos no comando, o piloto automático sai. Longe da estação, só olhar para outro lado não o atrapalha;
         // perto dela, só olhar para o porto, que é o que ele já faz.
         if self.station.is_some() && g != Guide::Point(Pointing::Dock) || matches!(g, Guide::Translate(_) | Guide::Burn(_)) {
@@ -872,6 +883,8 @@ impl Mission {
             }
             Guide::Turn { axis, deg } => self.gnc.turn(axis, deg as f64, &a),
             Guide::Spin { axis, deg_s } => self.gnc.spin(axis, deg_s as f64, &a),
+            // Zerado, é para parar: esquece o que faltava empurrar e, perto da estação, anula a velocidade até o porto.
+            Guide::Translate([0.0, 0.0, 0.0]) => (self.gnc.push, self.halting) = ([0.0; 3], self.station.is_some()),
             Guide::Translate(v) => {
                 for (p, v) in self.gnc.push.iter_mut().zip(v) {
                     *p = (*p + v as f64).clamp(-20.0, 20.0);
@@ -1157,6 +1170,24 @@ mod tests {
         run_for(&mut m, 10.0);
         let w = seen(&m);
         assert!((w.vel[0] - 0.5).abs() < 0.03 && m.craft.prop() < prop && m.craft.prop() > prop - 5.0, "{w:?}");
+    }
+
+    #[test]
+    fn parar_no_meio_de_um_empurrao_nao_deixa_resto() {
+        let mut m = capsule();
+        m.guide(Guide::Translate([0.5, 0.2, -0.3]));
+        run_for(&mut m, 0.6);
+        assert!(m.gnc.push != [0.0; 3] && norm(seen(&m).vel) > 0.05, "{:?}", seen(&m));
+        m.guide(Guide::Translate([0.0; 3]));
+        run_for(&mut m, 5.0);
+        assert!(!m.halting && m.gnc.push == [0.0; 3] && norm(seen(&m).vel) < 0.01, "{:?}", seen(&m));
+        // Girando para o porto ao mesmo tempo, também.
+        m.guide(Guide::Translate([0.5, 0.0, 0.0]));
+        m.guide(Guide::Point(Pointing::Dock));
+        run_for(&mut m, 4.0);
+        m.guide(Guide::Translate([0.0; 3]));
+        run_for(&mut m, 40.0);
+        assert!(!m.halting && m.gnc.push == [0.0; 3] && norm(seen(&m).vel) < 0.01, "{:?}", seen(&m));
     }
 
     #[test]

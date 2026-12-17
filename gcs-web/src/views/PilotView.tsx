@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Confirm } from '../components/Fields'
 import { Arc, Ball, CraftArt, drawBall, drawHud, PADICON, Ring, speedLimit, Stick, type Key } from '../components/Pilot'
 import { BODY, elements, norm } from '../lib/astro'
-import { dockChecks, qinv, rotate } from '../lib/attitude'
+import { dockChecks } from '../lib/attitude'
 import { fmtDuration } from '../lib/format'
 import { num, t as tr } from '../lib/i18n'
 import { BODY_NAME, POINTING, stateName } from '../lib/labels'
@@ -121,12 +121,8 @@ function Sticks() {
   const off = !station.canCommand || docked || station.telem?.state === 'Detumble'
   const turn = (axis: number, sign: number) => (way === 'turn' ? send('turn', { axis, deg: sign * deg }) : send('spin', { axis, rate: sign * rate }))
   const go = (x: number, y: number, z: number) => send('translate', { v: [x * push, y * push, z * push] })
-  const stop = () => {
-    const l = pilot.view
-    // Perto do porto, parar é parar em relação a ele.
-    if (l?.dock) send('translate', { v: rotate(qinv(l.q), rotate(l.dock.q, l.dock.vel)).map((v) => -v) })
-    else station.uplink('EngineCut')
-  }
+  // Zerado, é parar: a nave esquece o que faltava empurrar e, perto do porto, para em relação a ele.
+  const stop = () => send('translate', { v: [0, 0, 0] })
   const move: Key[] = [
     { id: 't-aft', key: 'q', hint: 'Q', label: tr('Para trás'), at: 'a', icon: PADICON.aft, go: () => go(-1, 0, 0) },
     { id: 't-up', key: 'w', hint: 'W', label: tr('Para cima'), at: 'n', icon: PADICON.up, go: () => go(0, 0, -1) },

@@ -159,4 +159,12 @@ impl Station {
         let dead = if x < 10.0 { 0.005 } else { 0.02 };
         if norm(need) < dead { [0.0; 3] } else { c.q.inv().out(self.port().0.out(need)) }
     }
+
+    /// O empurrão (m/s, no corpo) que para o centro da nave em relação ao porto. O anel fica longe do centro e
+    /// balança enquanto ela gira; o centro, não.
+    pub fn halt(&self, s: &State, c: &Adcs) -> V3 {
+        let (_, w, p) = self.port();
+        let vel = add(sub(s.v, p.v), cross(w, sub(p.r, s.r)));
+        c.q.inv().out(scale(vel, -1e3))
+    }
 }

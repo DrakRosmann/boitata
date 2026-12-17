@@ -118,7 +118,7 @@ Carga: `cmd u8, contador u32, argumentos, assinatura 8 bytes`.
 | 15 apontar | nave | `u8` mode |
 | 16 girar o alvo | nave | `eixo u8, i16` (0,01°) |
 | 17 mudar o giro | nave | `eixo u8, i16` (0,001°/s) |
-| 18 empurrar | nave | `i16×3` (mm/s, eixos do corpo) |
+| 18 empurrar | nave | `i16×3` (mm/s, eixos do corpo); tudo zero cancela o que falta e, perto de uma estação, para em relação ao porto |
 | 19 acender o motor | nave | `f32` (m/s) |
 | 20 apagar o motor, 21 soltar do porto | nave | |
 | 32 armar, 33 desarmar, 34 acender | caixa | |
