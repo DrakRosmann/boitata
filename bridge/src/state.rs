@@ -5,8 +5,9 @@ use boitata_bridge::astro::{self, Body};
 use boitata_bridge::geo::{self, dist_bearing};
 use boitata_bridge::orbit::{tle_from_orbit, Sat};
 use boitata_bridge::physics::{air, terminal, WindLayer};
-use boitata_bridge::planner::{predict_impact, predict_landing, Site};
+use boitata_bridge::planner::{predict_apogee, predict_impact, predict_landing, Site};
 use boitata_bridge::profile::{Kind, Profile};
+use boitata_bridge::propulsion::{self, Burn};
 use boitata_core::frame::Packet;
 use boitata_core::msg::{self, deploy, flag, id, Ack, Class, Cmd, Env, Event, EventCode, LogInfo, Nav, Orbit, PadStatus, Param, Reason, Space, State, Status, Trajectory};
 use serde::Serialize;
@@ -82,6 +83,8 @@ pub struct Vehicle {
     drift: BTreeMap<i32, (f64, f64, f64)>,
     /// Velocidade vertical suavizada, para a previsão de pouso.
     sink: f64,
+    /// Maior pressão dinâmica do voo, Pa, e quando (ms de bordo).
+    max_q: (f64, u32),
     /// Quando começou a descida de paraquedas (ms de bordo).
     descent_ms: Option<u32>,
 }
@@ -238,7 +241,7 @@ impl Vehicle {
                 }
             }
             id::TRAJECTORY => {
-                if let Some(j) = Trajectory::decode(b) {
+                if let Some(j) = Trajectory::read(b) {
                     self.on_trajectory(j, &mut news);
                 }
             }
@@ -257,6 +260,7 @@ impl Vehicle {
                 self.events.clear();
                 self.track.clear();
                 self.drift.clear();
+                self.max_q = (0.0, 0);
                 self.liftoff_ms = None;
                 self.landed_ms = None;
                 self.liftoff_epoch = None;
@@ -376,6 +380,86 @@ impl Vehicle {
             }
         }
         self.nav = Some(n);
+        if let Some(q) = self.q()
+            && q > self.max_q.0
+            // Só na subida: quem cai de volta passa por pressões maiores.
+            && n.vz > 0.0
+            && self.liftoff_ms.is_some()
+        {
+            self.max_q = (q, n.t_ms);
+        }
+    }
+
+    /// Pressão dinâmica, Pa, com o ar padrão na altitude medida e sem contar o vento.
+    fn q(&self) -> Option<f64> {
+        let n = self.nav?;
+        if self.tracker || self.in_space() {
+            return None;
+        }
+        let h = if n.fix >= 2 { n.alt_msl } else { n.alt } as f64;
+        let v = (n.vz as f64).hypot((n.vn as f64).hypot(n.ve as f64));
+        Some(if h > 85_000.0 { 0.0 } else { 0.5 * air(h.max(0.0)).rho * v * v })
+    }
+
+    /// Motores e propelente: o que o lançador manda, ou a curva do motor do foguete.
+    fn propulsion(&self, p: &Profile) -> Option<propulsion::Propulsion> {
+        match p.kind {
+            Kind::Rocket if self.kind().is_none_or(|k| k == "rocket") && !self.tracker => {
+                let flying = self.liftoff_ms.is_some();
+                let stage = self.status.map_or(0, |s| s.stage.max(1) as usize - 1);
+                let last = self.events.iter().rev().find(|e| matches!(e.code.as_str(), "Liftoff" | "StageIgnition"));
+                let out = last.is_some_and(|l| self.events.iter().any(|e| e.code == "Burnout" && e.t_ms > l.t_ms));
+                // Continuou depois de um reinício sem que a ignição tenha chegado: já queimou.
+                let late = flying && matches!(self.state(), Some(State::Coast | State::Ballistic | State::Drogue | State::Main | State::Landed));
+                let since = last.zip(self.nav).filter(|_| flying).map(|(l, n)| n.t_ms.saturating_sub(l.t_ms) as f64 / 1000.0);
+                Some(propulsion::rocket(&p.rocket, Burn { stage: if flying { stage } else { 0 }, since: since.or(late.then_some(1e6)), out: out || late }))
+            }
+            Kind::Spacecraft if self.kind().is_none_or(|k| k == "launcher") => {
+                let l = p.space.launcher.as_ref()?;
+                if self.in_space() {
+                    // Solta: o lançador ficou para trás, e os números são da nave.
+                    return self.trajectory.map(|j| propulsion::released(l, &j));
+                }
+                let craft = p.space.payload_kg + p.space.stages.iter().map(|s| s.dry_kg + s.prop_kg).sum::<f64>();
+                Some(propulsion::launcher(l, craft, self.trajectory.as_ref(), self.nav.map_or(0.0, |n| n.alt_msl as f64)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Para onde aponta o nariz e para onde ele vai, graus. Sem valor quando a atitude não quer dizer
+    /// nada: pendurado no paraquedas, no balão, no chão depois do pouso.
+    fn attitude(&self) -> Value {
+        let Some(n) = self.nav.filter(|_| !self.tracker && matches!(self.kind(), Some("rocket" | "launcher"))) else { return Value::Null };
+        if matches!(self.state(), Some(State::Boot | State::Drogue | State::Main | State::Landed)) || self.in_space() {
+            return Value::Null;
+        }
+        let (ve, vn, vz) = (n.ve as f64, n.vn as f64, n.vz as f64);
+        let (h, v) = (ve.hypot(vn), vz.hypot(ve.hypot(vn)));
+        let (t, a) = ((n.tilt as f64).to_radians(), (n.tilt_az as f64).to_radians());
+        let nose = [t.sin() * a.sin(), t.sin() * a.cos(), t.cos()];
+        let moving = v > 10.0;
+        let off = (nose[0] * ve + nose[1] * vn + nose[2] * vz) / v.max(1e-9);
+        json!({
+            "pitch": 90.0 - n.tilt, "heading": n.tilt_az, "roll_rate": n.roll_rate,
+            "path": moving.then(|| vz.atan2(h).to_degrees()), "track": (moving && h > 1.0).then(|| ve.atan2(vn).to_degrees().rem_euclid(360.0)),
+            "off": moving.then(|| off.clamp(-1.0, 1.0).acos().to_degrees()),
+        })
+    }
+
+    /// Para onde isto vai se o motor parar agora: o apogeu de um foguete, a órbita de um lançador.
+    fn coast(&self, site: Option<Site>, p: &Profile) -> Value {
+        if p.kind == Kind::Rocket && matches!(self.state(), Some(State::Boost | State::Coast)) {
+            let (Some(n), Some(b)) = (self.nav, self.propulsion(p)) else { return Value::Null };
+            let st = &p.rocket.stages[b.stage - 1];
+            let cda = st.cd * std::f64::consts::PI * st.diameter_m.powi(2) / 4.0;
+            let (h, t) = predict_apogee(n.alt as f64, [n.ve as f64, n.vn as f64, n.vz as f64], b.mass, cda, site.map_or(0.0, |s| s.elev));
+            return json!({"apogee": h, "eta": t});
+        }
+        let Some(j) = self.trajectory.filter(|_| self.kind() == Some("launcher")) else { return Value::Null };
+        let s = astro::State { r: [j.x, j.y, j.z], v: [j.vx, j.vy, j.vz] };
+        let e = astro::elements(&s, Body::Earth);
+        json!({"pe": e.pe, "ap": e.ap.is_finite().then_some(e.ap), "inc": e.inc})
     }
 
     /// Frase NMEA de um rastreador simples (GGA dá posição e altitude; RMC, a velocidade).
@@ -552,6 +636,8 @@ impl Vehicle {
             "impact": hit.map(|((la, lo), eta, v)| json!({"lat": la, "lon": lo, "eta": eta, "v": v, "dist": site.map(|s| dist_bearing((s.lat, s.lon), (la, lo)).0)})),
             "loss": if rx + lost > 0 { lost as f64 * 100.0 / (rx + lost) as f64 } else { 0.0 }, "rate": rx as f64 / 5.0, "received": self.received, "lost": self.lost,
             "pad": pad, "env": env, "space": space,
+            "prop": self.propulsion(p), "att": self.attitude(), "coast": self.coast(site, p),
+            "q": self.q(), "max_q": self.max_q.0, "max_q_t": self.liftoff_ms.filter(|_| self.max_q.0 > 0.0).map(|t0| self.max_q.1.saturating_sub(t0) as f64 / 1000.0),
             "traj": self.trajectory.map(|j| json!({"thrust": j.thrust_n, "prop": j.prop_kg, "mass": j.mass_kg, "stage": j.stage, "speed": astro::norm([j.vx, j.vy, j.vz])})),
         })
     }

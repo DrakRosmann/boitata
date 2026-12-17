@@ -10,7 +10,7 @@ export interface Stage { dry_kg: number; motor: Motor; diameter_m: number; cd: n
 export type Kind = 'rocket' | 'probe' | 'spacecraft'
 
 export type Mission = 'earth' | 'geo' | 'moon' | 'mars' | 'venus'
-export interface Launcher { name: string; stages: { dry_kg: number; prop_kg: number; thrust_n: number; isp_s: number; isp_sl: number }[]; diameter_m: number; cd: number; fairing_kg: number }
+export interface Launcher { name: string; stages: { dry_kg: number; prop_kg: number; thrust_n: number; isp_s: number; isp_sl: number; engines?: number }[]; diameter_m: number; cd: number; fairing_kg: number }
 export interface Engine { name: string; thrust_n: number; isp_s: number }
 export interface SpaceStage { dry_kg: number; prop_kg: number; engine: Engine }
 /** Estado (TEME, km e km/s) e queimas em m/s: progrado, normal e radial. */
@@ -118,8 +118,28 @@ export interface Telemetry {
   env: { temp: number | null; humidity: number | null; uv: number | null; radiation: number | null; light: number | null } | null
   space: SpaceNow | null
   sat: SatNow | null
+  /** O estado que o lançador ou a nave manda; `speed` é a inercial, km/s. */
+  traj: { thrust: number; prop: number; mass: number; stage: number; speed: number } | null
+  prop: Propulsion | null
+  att: Attitude | null
+  /** Se o motor parar agora: apogeu do foguete (m, s) ou órbita do lançador (km, graus). */
+  coast: { apogee?: number; eta?: number; pe?: number; ap?: number | null; inc?: number } | null
+  /** Pressão dinâmica, Pa; `max_q_t` em segundos de voo. */
+  q: number | null; max_q: number; max_q_t: number | null
   link: { down: string | null; rx_bytes: number; errors: number }
 }
+
+/** Motores e propelente por estágio (ver bridge/src/propulsion.rs). */
+export interface Propulsion {
+  measured: boolean; stage: number; thrust: number; mass: number; twr: number; power: number | null; dv: number | null
+  stages: StageNow[]
+}
+export interface StageNow {
+  state: 'ready' | 'lit' | 'empty' | 'off' | 'gone'; prop: number; full: number; thrust: number; max: number
+  lit: number | null; engines: number | null; left_s: number | null
+}
+/** Graus. `path` e `track`: para onde ele vai; `off`: entre o nariz e o caminho. */
+export interface Attitude { pitch: number; heading: number; roll_rate: number; path: number | null; track: number | null; off: number | null }
 
 export interface FlightEvent { n: number; t_ms: number; t: number | null; code: string; arg: number; alt: number; vz: number; at: number; body?: SatNow['body'] | null }
 /** [s de bordo, lat, lon, altura, velocidade vertical] */
@@ -169,7 +189,9 @@ export interface SimMsg {
 export interface AscentMsg {
   window?: number; payload?: number
   climb?: {
-    ok: boolean; points: [number, number, number, number, number][]; marks: { t: number; code: string; alt: number; v: number }[]; drops: [string, number, number][]
+    ok: boolean
+    /** s, km, km/s inercial, latitude, longitude, g, km/s em relação ao chão */
+    points: [number, number, number, number, number, number, number][]; marks: { t: number; code: string; alt: number; v: number }[]; drops: [string, number, number][]
     max_q: number; max_g: number; left_kg: number; left_dv: number; mass: number; thrust_weight: number; pe: number; ap: number; inc: number
   }
 }

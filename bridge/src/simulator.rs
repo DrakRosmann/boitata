@@ -84,15 +84,20 @@ struct Body {
 }
 
 impl Body {
+    /// `nose` em leste, norte, cima. Em pé, o eixo z da placa fica para o sul, como o estimador supõe.
     fn new(nose: V3) -> Self {
-        let helper = if nose[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let helper = if nose[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
         let y = cross(nose, helper);
         let y = scale(y, 1.0 / norm(y));
         Body { x: nose, y, z: cross(nose, y), roll: 0.0 }
     }
     /// Gira até o novo nariz, com rolamento; devolve o giro no corpo, rad/s.
     fn turn(&mut self, nose: V3, dt: f64) -> V3 {
-        let w = add(scale(cross(self.x, nose), 1.0 / dt), scale(nose, self.roll));
+        let c = cross(self.x, nose);
+        let s = norm(c);
+        // O ângulo, e não o seno dele: na troca de estágio o nariz vira bastante num passo só.
+        let k = if s > 1e-9 { s.atan2(dot(self.x, nose)) / s } else { 1.0 };
+        let w = add(scale(c, k / dt), scale(nose, self.roll));
         let out = [dot(w, self.x), dot(w, self.y), dot(w, self.z)];
         let rot = |v: V3| add(v, scale(cross(w, v), dt));
         (self.x, self.y) = (nose, rot(self.y));
@@ -120,6 +125,8 @@ struct Balloon3 {
 struct Craft {
     m: Mission,
     network: bool,
+    /// Atitude na subida, no referencial do lugar onde ela está.
+    body: Body,
     look: f64,
     soc: f64,
     rates: V3,
@@ -193,7 +200,7 @@ impl Sim {
                     }
                 };
                 let network = orbit.is_none();
-                World::Space(Box::new(Craft { m, network, look: -90.0, soc: 78.0, rates: [3.2, -2.1, 4.0], wheels: [0.0; 3], err: 90.0, stored: 48_000.0, sent: 0.0, mode: State::Detumble, orbit }))
+                World::Space(Box::new(Craft { m, network, body: Body::new([0.0, 0.0, 1.0]), look: -90.0, soc: 78.0, rates: [3.2, -2.1, 4.0], wheels: [0.0; 3], err: 90.0, stored: 48_000.0, sent: 0.0, mode: State::Detumble, orbit }))
             }
         };
         Ok(Sim { rng: Rng::new(a.seed), batt: 8.3, a, p, site, wind, world, t: 0.0, armed_at: None, fire_at: None, opened: [false; 2], gps_next: 0.0, gust: 0.0, start, last: Outputs::default(), state: State::Boot })
@@ -212,6 +219,16 @@ impl Sim {
             World::Balloon(b) => (b.pos[2], b.vel[2]),
             World::Space(c) => (c.m.ascent.as_ref().map_or(0.0, |a| a.place().2 * 1000.0 - self.site.elev), 0.0),
         }
+    }
+
+    /// Inclinação e rumo verdadeiros do nariz, graus.
+    pub fn nose(&self) -> Option<(f64, f64)> {
+        let n = match &self.world {
+            World::Rocket(f, _) => f.nose,
+            World::Balloon(_) => return None,
+            World::Space(c) => c.body.x,
+        };
+        Some((n[0].hypot(n[1]).atan2(n[2]).to_degrees(), n[0].atan2(n[1]).to_degrees().rem_euclid(360.0)))
     }
 
     /// O que o computador de voo fez depois de ler os sensores.
@@ -356,6 +373,7 @@ impl Sim {
                 s.trajectory = Some(Trajectory {
                     epoch_ms: ms as u64, x: st.r[0], y: st.r[1], z: st.r[2], vx: st.v[0], vy: st.v[1], vz: st.v[2],
                     thrust_n: c.m.thrust as f32, prop_kg: prop as f32, mass_kg: mass as f32, stage,
+                    engines: c.m.ascent.as_ref().map_or(Some((c.m.thrust > 0.0) as u8), |a| a.engines_lit()).unwrap_or(msg::ENGINES_UNKNOWN),
                 });
                 let (r, v) = orbit::ecef(st.r, st.v, ms);
                 let (lat, lon, alt) = orbit::geodetic(r);
@@ -369,8 +387,12 @@ impl Sim {
                 if let Some(a) = &c.m.ascent {
                     let along = dot(a.felt, a.nose);
                     let side = norm(sub(a.felt, scale(a.nose, along)));
+                    // O nariz em leste, norte, cima daqui: a unidade inercial já desconta a volta da Terra.
+                    let up = a.up();
+                    let east = astro::unit(cross([0.0, 0.0, 1.0], up));
+                    let gyro = c.body.turn([dot(a.nose, east), dot(a.nose, cross(up, east)), dot(a.nose, up)], dt.max(1e-6));
                     s.acc = Some([along, side, 0.0].map(|v| (v + self.rng.gauss() * 0.08) as f32));
-                    s.gyro = Some([0.0, 0.004, 0.0].map(|v: f64| (v + self.rng.gauss() * 0.001) as f32));
+                    s.gyro = Some(gyro.map(|v| (v + self.rng.gauss() * 0.001) as f32));
                     s.pressure = Some((air(alt * 1000.0).p + self.rng.gauss() * 3.0) as f32);
                     s.temp_c = 24.0;
                     s.fairing = !a.fairing;

@@ -107,7 +107,7 @@ function Profile() {
   return <Chart title={tr('Altura')} unit="m" series={series} height={150} zero />
 }
 
-function Recovery() {
+export function Recovery() {
   const t = station.telem
   const me = station.me
   if (!t || t.kind === 'spacecraft') return null
@@ -136,7 +136,7 @@ function Recovery() {
   )
 }
 
-function Emergency() {
+export function Emergency() {
   const t = station.telem!
   const on = station.canCommand
   if (t.kind === 'probe') {
@@ -157,7 +157,7 @@ function Emergency() {
 function Timeline() {
   const ev = station.events
   const climb = station.telem?.kind === 'launcher' ? station.ascent?.climb : undefined
-  const pl = climb ? climb.marks.map((m) => ({ t: m.t, code: m.code === 'Orbit' ? 'Separation' : m.code, alt: m.alt * 1000 })) : station.plan?.events
+  const pl = climb ? climb.marks.map((m) => ({ t: m.t, code: m.code === 'Orbit' ? 'Separation' : m.code, alt: m.alt * 1000 })) : station.plan?.events.filter((e) => e.code !== 'Staging')
   if (!ev.length && !pl) return null
   const seen = new Set(ev.map((e) => e.code))
   const past = station.telem?.t_flight ?? 0

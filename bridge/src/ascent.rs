@@ -18,6 +18,9 @@ pub struct LaunchStage {
     pub isp_s: f64,
     /// Impulso específico ao nível do mar.
     pub isp_sl: f64,
+    /// Quantos motores; 0 = não informado.
+    #[serde(default)]
+    pub engines: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -41,11 +44,11 @@ impl Launcher {
 }
 
 pub fn launchers() -> Vec<Launcher> {
-    let s = |dry_kg, prop_kg, thrust_n, isp_s, isp_sl| LaunchStage { dry_kg, prop_kg, thrust_n, isp_s, isp_sl };
+    let s = |dry_kg, prop_kg, thrust_n, isp_s, isp_sl, engines| LaunchStage { dry_kg, prop_kg, thrust_n, isp_s, isp_sl, engines };
     vec![
-        Launcher { name: "Lançador leve (600 kg em órbita baixa)".into(), stages: vec![s(2200.0, 25_000.0, 500e3, 311.0, 283.0), s(480.0, 5600.0, 66e3, 345.0, 100.0)], diameter_m: 1.8, cd: 0.35, fairing_kg: 120.0 },
-        Launcher { name: "Lançador médio (7 t em órbita baixa)".into(), stages: vec![s(13_500.0, 240_000.0, 4.9e6, 311.0, 283.0), s(2800.0, 62_000.0, 580e3, 347.0, 100.0)], diameter_m: 3.4, cd: 0.35, fairing_kg: 1500.0 },
-        Launcher { name: "Lançador pesado (20 t em órbita baixa)".into(), stages: vec![s(24_000.0, 410_000.0, 8.2e6, 311.0, 283.0), s(4000.0, 107_000.0, 980e3, 348.0, 100.0)], diameter_m: 3.7, cd: 0.35, fairing_kg: 1900.0 },
+        Launcher { name: "Lançador leve (600 kg em órbita baixa)".into(), stages: vec![s(2200.0, 25_000.0, 500e3, 311.0, 283.0, 9), s(480.0, 5600.0, 66e3, 345.0, 100.0, 1)], diameter_m: 1.8, cd: 0.35, fairing_kg: 120.0 },
+        Launcher { name: "Lançador médio (7 t em órbita baixa)".into(), stages: vec![s(13_500.0, 240_000.0, 4.9e6, 311.0, 283.0, 9), s(2800.0, 62_000.0, 580e3, 347.0, 100.0, 1)], diameter_m: 3.4, cd: 0.35, fairing_kg: 1500.0 },
+        Launcher { name: "Lançador pesado (20 t em órbita baixa)".into(), stages: vec![s(24_000.0, 410_000.0, 8.2e6, 311.0, 283.0, 9), s(4000.0, 107_000.0, 980e3, 348.0, 100.0, 1)], diameter_m: 3.7, cd: 0.35, fairing_kg: 1900.0 },
     ]
 }
 
@@ -221,7 +224,6 @@ impl Ascent {
             self.lit = !self.no_second;
             if self.no_second {
                 self.next_at = f64::MAX;
-                self.prop = 0.0;
             }
         }
         if self.fairing && h > 112.0 {
@@ -236,12 +238,17 @@ impl Ascent {
         self.thrust = 0.0;
         let mut dt = dt;
         if self.lit {
-            let p = (a.p / 101_325.0).min(1.0);
-            let isp = st.isp_s + (st.isp_sl - st.isp_s) * p;
-            let full = st.thrust_n * isp / st.isp_s * if self.engine_out && self.stage == 0 && self.t > 70.0 { 8.0 / 9.0 } else { 1.0 };
+            let (full, isp) = st.at(a.p);
+            let full = if self.lost_engine() { full * (1.0 - 1.0 / if st.engines > 1 { st.engines as f64 } else { 9.0 }) } else { full };
             self.thrust = full.min(THROTTLE_G * m);
             let ve = isp * G0;
-            self.nose = self.steer(self.thrust / m, ve);
+            let aim = self.steer(self.thrust / m, ve);
+            // Vira no máximo 5° por segundo: o foguete é comprido e pesado.
+            let (c, max) = (dot(self.nose, aim).clamp(-1.0, 1.0), 5f64.to_radians() * dt);
+            self.nose = if c >= max.cos() { aim } else {
+                let side = unit(sub(aim, scale(self.nose, c)));
+                add(scale(self.nose, max.cos()), scale(side, max.sin()))
+            };
             let flow = self.thrust / ve;
             if self.stage > 0 {
                 // No último passo, só o tempo que falta para a velocidade certa.
@@ -282,12 +289,26 @@ impl Ascent {
         }
     }
 
+    fn lost_engine(&self) -> bool {
+        self.engine_out && self.stage == 0 && self.t > 70.0
+    }
+    /// Motores acesos, se o lançador diz quantos tem.
+    pub fn engines_lit(&self) -> Option<u8> {
+        let n = self.l.stages[self.stage].engines;
+        (n > 0).then(|| if self.lit { n - (self.lost_engine() && n > 1) as u8 } else { 0 })
+    }
+
     pub fn orbit(&self) -> Elements {
         elements(&self.state(), Body::Earth)
     }
 }
 
 impl LaunchStage {
+    /// Empuxo máximo (N) e impulso específico (s) com a pressão do ar `p`, Pa.
+    pub fn at(&self, p: f64) -> (f64, f64) {
+        let isp = self.isp_s + (self.isp_sl - self.isp_s) * (p / 101_325.0).min(1.0);
+        (self.thrust_n * isp / self.isp_s, isp)
+    }
     fn cd_area(&self, l: &Launcher) -> f64 {
         l.cd * std::f64::consts::PI * l.diameter_m.powi(2) / 4.0
     }
@@ -337,8 +358,8 @@ pub struct Mark {
 pub struct Climb {
     pub kick: f64,
     pub ok: bool,
-    /// (s, km, km/s inercial, latitude, longitude).
-    pub points: Vec<(f64, f64, f64, f64, f64)>,
+    /// (s, km, km/s inercial, latitude, longitude, g, km/s em relação ao chão).
+    pub points: Vec<(f64, f64, f64, f64, f64, f64, f64)>,
     pub marks: Vec<Mark>,
     /// Onde caem o primeiro estágio e a coifa.
     pub drops: Vec<(&'static str, f64, f64)>,
@@ -394,7 +415,7 @@ pub fn fly(mut a: Ascent, dt: f64, full: bool) -> Climb {
             if a.t >= next {
                 next += 4.0;
                 let (la, lo, h) = a.place();
-                c.points.push((a.t, h, norm(a.v), la, lo));
+                c.points.push((a.t, h, norm(a.v), la, lo, norm(a.felt) / G0, norm(a.airspeed())));
             }
         }
     }
@@ -410,7 +431,7 @@ pub fn fly(mut a: Ascent, dt: f64, full: bool) -> Climb {
         mark(&mut c, &a, end);
         c.marks.sort_by(|x, y| x.t.total_cmp(&y.t));
         let (la, lo, h) = a.place();
-        c.points.push((a.t, h, norm(a.v), la, lo));
+        c.points.push((a.t, h, norm(a.v), la, lo, norm(a.felt) / G0, norm(a.airspeed())));
     }
     c
 }

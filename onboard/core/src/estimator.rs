@@ -9,7 +9,8 @@ use libm::{atan2f, cosf, fabsf, powf, sinf, sqrtf};
 
 type V3 = [f32; 3];
 
-/// Quatérnio corpo → referencial local (x norte, y leste, z para cima).
+/// Quatérnio corpo → referencial local (x norte, y oeste, z para cima: mão direita, como a placa).
+/// Sem bússola, o norte é por convenção: o eixo z da placa aponta para o sul na rampa.
 #[derive(Clone, Copy, Debug)]
 pub struct Quat([f32; 4]);
 
@@ -193,7 +194,7 @@ impl Estimator {
     pub fn tilt(&self) -> (f32, f32) {
         let n = self.att.rotate([1.0, 0.0, 0.0]);
         let h = sqrtf(n[0] * n[0] + n[1] * n[1]);
-        let az = if h < 1e-3 { 0.0 } else { atan2f(n[1], n[0]).to_degrees() };
+        let az = if h < 1e-3 { 0.0 } else { atan2f(-n[1], n[0]).to_degrees() };
         (atan2f(h, n[2]).to_degrees(), if az < 0.0 { az + 360.0 } else { az })
     }
 

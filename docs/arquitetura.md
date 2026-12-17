@@ -50,6 +50,16 @@ Se o foguete não decola depois da ignição, a tela pede 60 s antes de alguém 
 
 A ponte manda armar e acender, mas quem permite é a caixa (veja [protocolo.md](protocolo.md)).
 
+## Painel da subida
+
+A ponte calcula em `propulsion.rs` o que a tela mostra de motores e propelente. O lançador manda empuxo, propelente,
+massa e motores acesos no pacote de trajetória. Um foguete de motor sólido não mede nada disso: vale a curva do motor do
+perfil, contada desde a ignição que a telemetria anunciou, e o fim da queima anunciado manda mais que a curva. Nos dois
+casos a resposta diz se o número foi medido (`measured`).
+
+A pressão dinâmica usa o ar padrão na altitude medida e não conta o vento. O apogeu "se parar agora" integra a subida
+livre com arrasto; a órbita do lançador sai da posição e da velocidade do momento.
+
 ## Previsão
 
 O planejador integra o voo em três graus de liberdade, com atmosfera padrão, arrasto que varia com o

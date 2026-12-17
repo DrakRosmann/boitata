@@ -47,6 +47,7 @@ pub struct Plan {
     pub t_apogee: f64,
     pub max_v: f64,
     pub max_mach: f64,
+    /// Na subida.
     pub max_q: f64,
     pub max_g: f64,
     /// Velocidade ao sair da rampa, m/s.
@@ -162,6 +163,11 @@ fn fly_rocket(p: &Profile, site: Site, rail: Rail, wind: &[WindLayer], s: &Sprea
         }
         if f.stage != stage {
             stage = f.stage;
+            // O estágio vazio se solta no mesmo passo em que acaba a queima.
+            if lit {
+                lit = false;
+                event(&mut plan, &f, "Burnout");
+            }
             event(&mut plan, &f, "Staging");
         }
         if !lit && f.thrust() > 0.0 {
@@ -171,7 +177,9 @@ fn fly_rocket(p: &Profile, site: Site, rail: Rail, wind: &[WindLayer], s: &Sprea
         let v = norm(f.vel);
         plan.max_v = plan.max_v.max(v);
         plan.max_mach = plan.max_mach.max(f.mach());
-        plan.max_q = plan.max_q.max(f.q());
+        if apogee.is_none() {
+            plan.max_q = plan.max_q.max(f.q());
+        }
         if f.canopy == Canopy::None && !f.landed {
             plan.max_g = plan.max_g.max(norm(f.felt) / G0);
         }
@@ -385,6 +393,22 @@ pub fn predict_landing(pos: (f64, f64), alt: f64, vz: f64, elev: f64, wind: &[Wi
     (offset(pos.0, pos.1, e, n), t)
 }
 
+/// Até onde sobe, em metros sobre a rampa, e em quantos segundos, se o motor não empurrar mais.
+pub fn predict_apogee(alt: f64, vel: V3, mass: f64, cda: f64, elev: f64) -> (f64, f64) {
+    let (mut h, mut v, mut t) = (alt, vel, 0.0);
+    while v[2] > 0.0 && t < 3600.0 {
+        let dt = if h > 30_000.0 { 0.2 } else { 0.05 };
+        let a = air(elev + h);
+        let s = norm(v);
+        let k = 0.5 * a.rho * cda * mach_factor(s / a.sound) * s / mass;
+        let g = G0 * (R_EARTH / (R_EARTH + elev + h)).powi(2);
+        v = scale(add(v, [0.0, 0.0, -g * dt]), 1.0 / (1.0 + k * dt));
+        h += v[2] * dt;
+        t += dt;
+    }
+    (h, t)
+}
+
 /// Onde e quando bate no chão, e a que velocidade, se nada mais abrir nem acender: posição, altura
 /// sobre a rampa, velocidade (leste, norte, cima), massa e Cd·área do corpo.
 pub fn predict_impact(pos: (f64, f64), alt: f64, vel: V3, mass: f64, cda: f64, elev: f64, wind: &[WindLayer]) -> ((f64, f64), f64, f64) {
@@ -430,6 +454,9 @@ mod tests {
             let codes: Vec<_> = r.events.iter().map(|e| e.code).collect();
             assert!(codes.ends_with(&["Apogee", "DrogueCmd", "MainCmd", "Landed"]), "{id}: {codes:?}");
             assert!(!r.warnings.iter().any(|w| w.level == "crit"), "{id}: {:?}", r.warnings);
+            if ["sondagem", "dois_estagios"].contains(&id) {
+                assert!(codes.starts_with(&["Liftoff", "Burnout", "Staging", "StageIgnition", "Burnout", "Apogee"]), "{id}: {codes:?}");
+            }
         }
     }
 
@@ -442,6 +469,19 @@ mod tests {
         assert!(b.max_range > a.max_range);
         // Mesmo sorteio, mesmo resultado.
         assert_eq!(plan(&p, SITE, RAIL, &wind(8.0), 60).unwrap().r95, b.r95);
+    }
+
+    #[test]
+    fn apogeu_previsto_em_voo() {
+        // Do fim da queima em diante, chega ao mesmo apogeu do planejador.
+        let p = preset("alta_potencia");
+        let r = plan(&p, SITE, Rail { tilt: 0.0, ..RAIL }, &[], 0).unwrap();
+        let st = &p.rocket.stages[0];
+        let at = r.track.iter().find(|x| x.t > st.motor.burn_s() + 0.2).unwrap();
+        let mass = p.rocket.payload_kg + st.dry_kg + st.motor.total_kg - st.motor.propellant_kg;
+        let (h, t) = predict_apogee(at.alt, [0.0, 0.0, at.v], mass, st.cd * std::f64::consts::PI * st.diameter_m.powi(2) / 4.0, SITE.elev);
+        assert!((h - r.apogee).abs() < r.apogee * 0.03, "{h} {}", r.apogee);
+        assert!((at.t + t - r.t_apogee).abs() < 0.6, "{} {}", at.t + t, r.t_apogee);
     }
 
     #[test]

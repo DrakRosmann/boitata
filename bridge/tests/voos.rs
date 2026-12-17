@@ -8,7 +8,7 @@ use boitata_bridge::simulator::{Board, Config, Fail, Sim};
 use boitata_core::auth::DEFAULT_KEY;
 use boitata_core::fc::TxQueue;
 use boitata_core::frame::Packet;
-use boitata_core::msg::{self, Ack, Cmd, Command, Event, EventCode, State, TC_VEHICLE};
+use boitata_core::msg::{self, Ack, Cmd, Command, Event, EventCode, Nav, State, TC_VEHICLE};
 use boitata_core::params::Params;
 
 const SITE: Site = Site { lat: -2.3733, lon: -44.3964, elev: 40.0 };
@@ -20,6 +20,8 @@ struct Voo {
     tx: TxQueue,
     counter: u32,
     eventos: Vec<(EventCode, f64, f64)>,
+    /// Tempo, atitude medida e verdadeira (inclinação e rumo), em cada pacote de navegação.
+    atitude: Vec<(f64, State, (f64, f64), (f64, f64))>,
     vistos: Vec<u8>,
     apogeu: f64,
     /// Altura verdadeira quando cada paraquedas foi mandado abrir.
@@ -32,7 +34,7 @@ impl Voo {
         let cfg = Config { site: SITE, wind: (90.0, 4.0), rail: (4.0, 90.0), fail: fail.to_vec(), no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: preset == "nave", date: None };
         let placa = Board::new(&p, DEFAULT_KEY, 1);
         let sessao = placa.fc.status().session;
-        let mut v = Voo { sim: Sim::new(cfg, p).unwrap(), placa, sessao, tx: TxQueue::new(), counter: 0, eventos: vec![], vistos: vec![], apogeu: 0.0, pouso_v: 0.0 };
+        let mut v = Voo { sim: Sim::new(cfg, p).unwrap(), placa, sessao, tx: TxQueue::new(), counter: 0, eventos: vec![], atitude: vec![], vistos: vec![], apogeu: 0.0, pouso_v: 0.0 };
         v.run(5.0, |_| false);
         v
     }
@@ -56,6 +58,9 @@ impl Voo {
                 self.pouso_v = -v;
             }
             while let Some(p) = self.tx.pop_front() {
+                if let (true, Some(n), Some(real)) = (p.apid == msg::TM_VEHICLE | msg::id::NAV, Nav::decode(&p.payload), self.sim.nose()) {
+                    self.atitude.push((self.sim.t(), self.placa.fc.state, (n.tilt as f64, n.tilt_az as f64), real));
+                }
                 if p.apid == msg::TM_VEHICLE | msg::id::EVENT {
                     let e = Event::decode(&p.payload).unwrap();
                     if !self.vistos.contains(&e.n) {
@@ -102,6 +107,24 @@ impl Voo {
     fn sim_main_alt(&self) -> f64 {
         self.placa.fc.params.get(Params::index("MAIN_ALT").unwrap()) as f64
     }
+}
+
+/// Diferença entre dois rumos, graus.
+fn giro(a: f64, b: f64) -> f64 {
+    ((a - b + 540.0).rem_euclid(360.0) - 180.0).abs()
+}
+
+#[test]
+fn atitude_do_foguete_confere() {
+    // A rampa aponta para o leste, e o nariz tomba para o leste.
+    let v = Voo::new("universitario", &[]).voar();
+    let subida: Vec<_> = v.atitude.iter().filter(|a| matches!(a.1, State::Boost | State::Coast)).collect();
+    assert!(subida.len() > 100);
+    for (t, _, m, r) in &subida {
+        assert!((m.0 - r.0).abs() < 3.0, "{t}: {m:?} {r:?}");
+        assert!(r.0 < 3.0 || giro(m.1, r.1) < 20.0, "{t}: {m:?} {r:?}");
+    }
+    assert!(subida.iter().any(|a| a.3.0 > 4.0 && giro(a.3.1, 90.0) < 45.0));
 }
 
 #[test]
@@ -297,6 +320,37 @@ fn missoes_espaciais_do_chao_ao_destino() {
         assert_eq!(queimas, ev.iter().filter(|e| **e == BurnEnd).count(), "{}", s.id);
         assert_eq!(queimas > 0, !matches!(s.id, "cubesat" | "observacao" | "motor_a_menos"), "{}", s.id);
     }
+}
+
+#[test]
+fn atitude_do_lancador_confere() {
+    let s = boitata_bridge::scenario::find("cubesat").unwrap();
+    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, date: None };
+    let mut placa = Board::new(&s.profile(), DEFAULT_KEY, 1);
+    let sessao = placa.fc.status().session;
+    let mut sim = Sim::new(cfg, s.profile()).unwrap();
+    let mut tx = TxQueue::new();
+    let (mut pior, mut deitou) = (0f64, 0f64);
+    for i in 0..60_000 {
+        placa.step(&mut sim, 0.01, &mut tx);
+        if i == 500 {
+            let c = Command { cmd: Cmd::Arm as u8, counter: 1, args: Default::default() };
+            placa.fc.command(&Packet::new(true, TC_VEHICLE, 0, &c.encode(&DEFAULT_KEY, TC_VEHICLE, sessao)).unwrap(), &mut tx);
+        }
+        if sim.mission().unwrap().separated() {
+            break;
+        }
+        while let Some(p) = tx.pop_front() {
+            if p.apid == msg::TM_VEHICLE | msg::id::NAV {
+                let (n, r) = (Nav::decode(&p.payload).unwrap(), sim.nose().unwrap());
+                pior = pior.max((n.tilt as f64 - r.0).abs());
+                deitou = deitou.max(r.0);
+                assert!(r.0 < 5.0 || giro(n.tilt_az as f64, r.1) < 5.0, "{i}: {n:?} {r:?}");
+            }
+        }
+    }
+    println!("erro {pior:.1}°, deitou até {deitou:.0}°");
+    assert!(pior < 3.0 && deitou > 75.0, "{pior} {deitou}");
 }
 
 #[test]

@@ -295,8 +295,6 @@ class Station {
         this.say(name)
         // Solta em órbita, o que interessa é o espaço.
         if (m.event.code === 'Separation' && this.view === 'fly') this.setView('orbit')
-        // Na decolagem o que interessa é o mapa.
-        if (m.event.code === 'Liftoff' && this.view === 'launch') this.setView('fly')
         this.emit('events')
         break
       }

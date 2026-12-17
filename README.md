@@ -7,7 +7,7 @@ mato, acompanha naves em órbita e planeja as manobras delas. Vem com o programa
 O nome é o da cobra de fogo das lendas brasileiras. O projeto deriva da estação do drone
 [Aracuã-7](https://github.com/DrakRosmann/aracua-7).
 
-![Contagem em T−9 s, com todos os critérios em GO](docs/img/lancar.jpg)
+![Contagem em T−10 s, com todos os critérios em GO](docs/img/lancar.jpg)
 
 > **Antes de usar com foguete de verdade, leia [Limites e segurança](#limites-e-segurança).** Este programa
 > nunca voou. Tudo aqui foi testado só com o veículo simulado.
@@ -41,6 +41,13 @@ acontecimento, provocar falhas no meio do voo ou desligar o piloto automático e
 **Lançar.** Contagem regressiva com esperas programadas, lista de verificação e votação GO ou NO-GO. A
 estação confere sozinha telemetria, sensores, bateria, GPS, vento, rajada, continuidade, inclinação e
 se 95% dos pousos previstos cabem na área de segurança, com e sem paraquedas. Um critério que falha segura a contagem.
+
+Depois da decolagem a mesma tela acompanha a subida: propelente e motores de cada estágio, empuxo, massa, atitude,
+altura, velocidade, aceleração, Mach, pressão dinâmica e a sequência do voo, sempre ao lado do previsto. Num lançador,
+também a órbita que ele teria se desligasse agora. Motor sólido não mede o próprio propelente: num foguete, propelente
+e empuxo saem da curva do motor, e a tela avisa que são estimados.
+
+![Lançador na subida, com um motor a menos](docs/img/subida-painel.jpg)
 
 **Voo.** Mapa com o rastro, altura medida sobre a prevista, sequência de eventos e anúncio por voz. Na subida, um ✕
 mostra onde o foguete cai se nada abrir; na descida, o pouso é recalculado. Depois, a tela guia a pessoa até o veículo, com direção e distância, e o mapa

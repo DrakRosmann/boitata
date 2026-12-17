@@ -401,9 +401,23 @@ message! {
 message! {
     /// Onde está e para onde vai, no referencial equatorial centrado na Terra (TEME): km e km/s.
     /// Vale em qualquer trajetória, também na subida e longe da Terra, onde elementos não servem.
-    /// `thrust_n` é o empuxo de agora; `prop_kg`, o propelente que sobra na nave.
+    /// `thrust_n` é o empuxo de agora; `prop_kg`, o propelente que sobra no estágio do lançador ou,
+    /// depois de solta, na nave; `engines`, quantos motores estão acesos (`ENGINES_UNKNOWN` = não se sabe).
     Trajectory {
-        epoch_ms: u64, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, thrust_n: f32, prop_kg: f32, mass_kg: f32, stage: u8,
+        epoch_ms: u64, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, thrust_n: f32, prop_kg: f32, mass_kg: f32, stage: u8, engines: u8,
+    }
+}
+
+pub const ENGINES_UNKNOWN: u8 = 0xFF;
+
+impl Trajectory {
+    /// Aceita também as gravações de antes de `engines` existir.
+    pub fn read(b: &[u8]) -> Option<Trajectory> {
+        Self::decode(b).or_else(|| {
+            let mut old = Buf::from_slice(b).ok()?;
+            old.push(ENGINES_UNKNOWN).ok()?;
+            Self::decode(&old)
+        })
     }
 }
 

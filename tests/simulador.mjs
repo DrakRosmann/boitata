@@ -73,11 +73,15 @@ const falhas = await suite('Ponte + simulador', [
     c.send({ cmd: 'count_start' })
     await c.until(() => c.last.launch.phase === 'counting' && c.last.launch.left < 9 && c.t.pad.armed, 12_000, 'caixa armada na contagem final')
     verdade(c.t.pad.siren, 'a sirene devia tocar')
+    verdade(!c.t.prop.measured && c.t.prop.stages[0].state === 'ready' && c.t.prop.stages[0].prop === c.t.prop.stages[0].full && c.t.prop.thrust === 0, JSON.stringify(c.t.prop))
     await c.until(() => c.events.includes('Liftoff'), 12_000, 'decolagem')
+    await c.until(() => c.t.prop.stages[0].state === 'lit' && c.t.prop.stages[0].prop < c.t.prop.stages[0].full * 0.8 && c.t.q > 100, 5_000, 'propelente caindo')
+    verdade(c.t.prop.twr > 1 && c.t.att.pitch > 60 && c.t.coast.apogee > c.t.alt, JSON.stringify([c.t.prop, c.t.att, c.t.coast]))
     await c.until(() => c.t.state === 'Coast' && c.t.impact, 10_000, 'onde cai sem paraquedas')
     verdade(c.t.impact.v > 60 && c.t.impact.eta > 10, JSON.stringify(c.t.impact))
     verdade(c.last.launch.phase === 'flight' || (await sleep(400), c.last.launch.phase === 'flight'), 'fase de voo')
     await c.until(() => c.t.state === 'Drogue' && c.t.landing, 30_000, 'previsão de pouso no piloto')
+    verdade(c.t.prop.stages[0].state === 'empty' && c.t.att === null && c.t.max_q > 1000, JSON.stringify([c.t.prop, c.t.att, c.t.max_q]))
     const previsto = c.t.landing
     await c.until(() => c.events.includes('Landed'), 120_000, 'pouso')
     igual(c.events, ['Armed', 'Liftoff', 'Burnout', 'Apogee', 'DrogueCmd', 'DrogueOk', 'MainCmd', 'MainOk', 'Landed'], 'eventos')
@@ -358,7 +362,11 @@ const falhas = await suite('Ponte + simulador', [
       c.send({ cmd: 'count_start' })
       await c.until(() => c.events.includes('Liftoff'), 30_000, 'decolagem')
       verdade(Math.abs(c.t.t - m().window) < 60_000, 'decolou fora da janela')
+      await c.until(() => c.t.prop.thrust > 0 && c.t.q > 1000, 20_000, 'subindo')
+      verdade(c.t.prop.measured && c.t.prop.stages[0].lit === 9 && c.t.prop.stages[1].state === 'ready' && c.t.prop.power > 0.9 && c.t.coast.pe < 0, JSON.stringify([c.t.prop, c.t.coast]))
       sim({ speed: 60 })
+      await c.until(() => c.t.prop.stage === 2 && c.t.prop.stages[1].state === 'lit', 30_000, 'segundo estágio')
+      verdade(c.t.prop.stages[0].state === 'gone' && c.t.att.pitch < 70, JSON.stringify([c.t.prop, c.t.att]))
       await c.until(() => c.events.includes('Separation') && c.ev.some((e) => e.code === 'Orbit' && e.body === 'earth'), 60_000, 'órbita da Terra')
       igual(c.events.filter((e) => ['Liftoff', 'Burnout', 'StageIgnition', 'Fairing', 'Separation'].includes(e)).sort(), ['Burnout', 'Burnout', 'Fairing', 'Liftoff', 'Separation', 'StageIgnition'], 'subida')
       await c.until(() => c.last.flights.flights.at(-1)?.outcome === 'orbit', 5_000, 'diário')
@@ -366,9 +374,11 @@ const falhas = await suite('Ponte + simulador', [
       sim({ speed: 0 })
       sim({ pause: true })
       await c.until(() => c.last.sim.sim.paused, 3_000, 'pausa')
+      // A telemetria já a caminho quando a pausa chega ainda traz a hora de antes dela.
+      await sleep(400)
       const parado = c.t.t
       await sleep(1500)
-      verdade(c.t.t === parado && c.t.connected, 'o relógio devia parar sem perder o sinal')
+      verdade(c.t.t === parado && c.t.connected, `o relógio devia parar sem perder o sinal: andou ${c.t.t - parado} ms, ligado ${c.t.connected}`)
       sim({ pause: false })
       const fim = Date.now() + 120_000
       while (!c.ev.some((e) => e.code === 'Orbit' && e.body === 'moon')) {

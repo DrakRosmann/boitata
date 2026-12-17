@@ -40,5 +40,7 @@ export const tk = (s: string) => s
 
 /** Número no formato da língua (vírgula decimal em português). */
 export function num(v: number, digits = 1): string {
+  // Sem isto, uma altura de −0,3 m sai como "-0".
+  if (Math.abs(v) < 0.5 * 10 ** -digits) v = 0
   return v.toLocaleString(lang === 'pt' ? 'pt-BR' : 'en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
 }

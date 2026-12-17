@@ -47,9 +47,10 @@ O veículo simulado usa mais dois, `0x300` e `0x030`: veja [Controles do simulad
 | 9 | Caixa | 2 Hz | `t_ms u32, flags u16, batt_mv u16, wind f32, wind_dir u16, gust f32, temp_c f32, humidity u8, pressure f32, fired_ms u32, session u32` |
 | 10 | Memória | 5 s, no chão | `total u16, used u16, active u8`, depois até 16 vezes `n u16, first u16, blocks u16` (voo, primeiro bloco e quantos; tudo em blocos de 512 bytes) |
 | 11 | Trecho da gravação | a pedido | `block u16, part u8 (0 a 7), 64 bytes` |
-| 12 | Trajetória | nave, 4 Hz | `epoch_ms u64, x f64, y f64, z f64, vx f64, vy f64, vz f64, thrust_n f32, prop_kg f32, mass_kg f32, stage u8` (TEME, km e km/s) |
+| 12 | Trajetória | nave, 4 Hz | `epoch_ms u64, x f64, y f64, z f64, vx f64, vy f64, vz f64, thrust_n f32, prop_kg f32, mass_kg f32, stage u8, engines u8` (TEME, km e km/s; `engines`: motores acesos, 255 = não se sabe; pacotes antigos não têm esse último byte) |
 
-O eixo x do corpo aponta para o nariz. `alt` é a altura sobre a rampa; `alt_msl`, a do GPS. As cópias de um
+O eixo x do corpo aponta para o nariz, e o z, em pé na rampa, para o sul: sem bússola, é disso que sai o rumo
+`tilt_az` (0 = norte, 90 = leste). `alt` é a altura sobre a rampa; `alt_msl`, a do GPS. As cópias de um
 evento têm o mesmo `n`.
 
 **class:** 1 foguete, 2 sonda, 3 nave, 4 lançador com uma nave em cima (depois de solta, os estados são os da nave).
