@@ -216,6 +216,7 @@ pub fn presets() -> Vec<(&'static str, Profile)> {
         ("balao", Profile { name: "Sonda em balão (30 km)".into(), kind: Kind::Probe, ..hpr.clone() }),
         ("nave", on(0, craft("CubeSat em órbita baixa", 437.5, Mission::Earth, (500.0, 500.0, 97.4), (0.0, None), 4.0, vec![stage(0.8, 0.4, "Gás frio 50 mN")]))),
         ("observacao", on(0, craft("Observação da Terra", 2250.0, Mission::Earth, (520.0, 520.0, 97.5), (0.0, None), 130.0, vec![stage(20.0, 25.0, "Hidrazina 22 N")]))),
+        ("capsula", on(2, craft("Cápsula tripulada", 2216.0, Mission::Earth, (420.0, 420.0, 51.6), (0.0, None), 9600.0, vec![stage(800.0, 1600.0, "Bipropelente 4 kN")]))),
         ("geo", on(1, craft("Satélite geoestacionário", 4200.0, Mission::Geo, (250.0, 35_786.0, 6.0), (0.0, None), 1800.0, vec![stage(200.0, 1600.0, "Bipropelente 450 N")]))),
         (
             "lua",

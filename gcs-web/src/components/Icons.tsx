@@ -28,6 +28,7 @@ export const Icon = {
   rocket: () => <S><path d="M12 2.5c3 2.4 4.3 5.6 4.3 9v4.5H7.7v-4.5c0-3.4 1.3-6.6 4.3-9z" /><circle cx="12" cy="9.5" r="1.6" /><path d="M7.7 12.5 5 15.5v3l2.7-1.5M16.3 12.5l2.7 3v3L16.3 17M10.3 18.5 12 21.5l1.7-3" /></S>,
   map: () => <S><path d="M3 6l6-2.5 6 2.5 6-2.5v14.5l-6 2.5-6-2.5-6 2.5zM9 3.5V18M15 6v14.5" /></S>,
   orbit: () => <S><circle cx="12" cy="12" r="3.5" /><ellipse cx="12" cy="12" rx="9.5" ry="4" transform="rotate(-30 12 12)" /><circle cx="19.5" cy="6.8" r="1.4" /></S>,
+  stick: () => <S><circle cx="12" cy="12" r="8.5" /><path d="M12 2v5M12 17v5M2 12h5M17 12h5" /><path d="M9 12h6M12 9v6" /></S>,
   voice: () => <S><path d="M4 10v4h3l5 4V6l-5 4z" /><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11" /></S>,
 }
 

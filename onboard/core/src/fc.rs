@@ -1,12 +1,13 @@
 //! Computador de voo: recebe os sensores, decide a fase e quando abrir os paraquedas,
 //! responde aos comandos e gera a telemetria.
 //!
-//! Não há guiamento: a Boitatá só observa a trajetória e cuida da recuperação.
+//! Não há guiamento: a Boitatá só observa a trajetória e cuida da recuperação. Numa nave, confere os
+//! pedidos de atitude e de empurrão e os entrega a quem controla a atitude (`Outputs::guide`).
 
 use crate::auth::{Guard, Key, Verdict, DEFAULT_KEY};
 use crate::estimator::{pressure_altitude, Estimator, Meas};
 use crate::frame::Packet;
-use crate::msg::{self, deploy, flag, id, Ack, AckResult, Class, Cmd, Command, Env, Event, EventCode, Nav, Orbit, Param, Reason, Space, State, Status, Trajectory};
+use crate::msg::{self, deploy, flag, id, Ack, AckResult, Attitude, Class, Cmd, Command, Docking, Env, Event, EventCode, Nav, Orbit, Param, Pointing, Reason, Space, State, Status, Target, Trajectory};
 use crate::params::{self, Params};
 use crate::resume::{self, Snapshot};
 use crate::G0;
@@ -50,9 +51,26 @@ pub struct Sensors {
     pub space: Option<Space>,
     pub orbit: Option<Orbit>,
     pub trajectory: Option<Trajectory>,
+    /// Do controle de atitude; sem ele, a nave recusa os pedidos de apontar e empurrar.
+    pub attitude: Option<Attitude>,
+    /// Do sensor de aproximação, com um porto à vista.
+    pub target: Option<Target>,
     /// Chaves do lançador: coifa largada, nave solta.
     pub fairing: bool,
     pub separated: bool,
+}
+
+/// O que a estação pediu ao controle de atitude da nave. Ângulos em graus, nos eixos do corpo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Guide {
+    Point(Pointing),
+    Turn { axis: usize, deg: f32 },
+    Spin { axis: usize, deg_s: f32 },
+    /// m/s.
+    Translate([f32; 3]),
+    Burn(f32),
+    Cut,
+    Undock,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -63,6 +81,7 @@ pub struct Outputs {
     pub payload: bool,
     /// Modo pedido à nave.
     pub mode: Option<State>,
+    pub guide: Option<Guide>,
     pub reboot: bool,
 }
 
@@ -109,9 +128,12 @@ pub struct FlightComputer {
     next_orbit: u32,
     next_param: u32,
     next_traj: u32,
+    next_att: u32,
+    docking: u8,
     fairing: bool,
     burning: bool,
     out: Outputs,
+    guide: Option<Guide>,
     started: bool,
     /// Somado ao relógio da placa: um voo retomado continua no tempo em que estava.
     clock: u32,
@@ -186,9 +208,12 @@ impl FlightComputer {
             next_orbit: 0,
             next_param: 0,
             next_traj: 0,
+            next_att: 0,
+            docking: 0,
             fairing: false,
             burning: false,
             out: Outputs::default(),
+            guide: None,
             started: false,
             clock: 0,
             waking: None,
@@ -302,6 +327,7 @@ impl FlightComputer {
             self.enter(if self.craft() || s.separated { State::Detumble } else { State::Ground });
         }
         self.out.mode = None;
+        self.out.guide = self.guide.take();
         self.out.reboot = false;
         let dt = dt_ms as f32 / 1000.0;
 
@@ -645,6 +671,15 @@ impl FlightComputer {
                 self.event(if on { EventCode::BurnStart } else { EventCode::BurnEnd }, t.stage);
             }
         }
+        if let Some(t) = self.s.target.filter(|t| t.state != self.docking) {
+            let was = core::mem::replace(&mut self.docking, t.state);
+            match Docking::from_u8(t.state) {
+                Some(Docking::Docked) => self.event(EventCode::Docked, 0),
+                Some(Docking::Bounced | Docking::Crashed) => self.event(EventCode::HardContact, t.state),
+                _ if was == Docking::Docked as u8 => self.event(EventCode::Undocked, 0),
+                _ => {}
+            }
+        }
         let Some(sp) = self.s.space else { return };
         let rate = [sp.rate_x, sp.rate_y, sp.rate_z].iter().map(|r| (*r as i32).abs()).max().unwrap_or(0);
         if (sp.soc as f32) < self.p(params::SAFE_SOC) && self.state != State::Safe {
@@ -831,6 +866,26 @@ impl FlightComputer {
                 self.set_mode(m);
                 Ok(())
             }
+            Cmd::Point | Cmd::Turn | Cmd::Spin | Cmd::Translate | Cmd::Burn | Cmd::EngineCut | Cmd::Undock => {
+                if !self.craft() {
+                    return Err(Reason::WrongVehicle);
+                }
+                if self.s.attitude.is_none() {
+                    return Err(Reason::NoSensors);
+                }
+                let g = guide(c).ok_or(invalid)?;
+                // Apagar o motor vale sempre. Parando o giro da separação, mais nada; em segurança, só apontar.
+                let fine = match g {
+                    Guide::Cut => true,
+                    Guide::Translate(_) | Guide::Burn(_) | Guide::Undock => self.state > State::Safe,
+                    _ => self.state > State::Detumble,
+                };
+                if !fine {
+                    return Err(Reason::BadState);
+                }
+                self.guide = Some(g);
+                Ok(())
+            }
             Cmd::LogRead | Cmd::LogErase => {
                 // Em voo o rádio é da telemetria, e apagar com o foguete armado tiraria a gravação.
                 if !matches!(self.state, State::Ground | State::Landed) && !self.craft() {
@@ -1003,6 +1058,14 @@ impl FlightComputer {
         {
             self.send(tx, id::TRAJECTORY, &j.encode());
         }
+        if self.craft() && due(&mut self.next_att, t, 200) {
+            if let Some(a) = self.s.attitude {
+                self.send(tx, id::ATTITUDE, &Attitude { t_ms: t, ..a }.encode());
+            }
+            if let Some(a) = self.s.target {
+                self.send(tx, id::TARGET, &Target { t_ms: t, ..a }.encode());
+            }
+        }
         if let Some(i) = self.param_next
             && due(&mut self.next_param, t, 40)
         {
@@ -1012,6 +1075,20 @@ impl FlightComputer {
             self.param_next = (i as usize + 1 < params::COUNT).then_some(i + 1);
         }
     }
+}
+
+/// Lê e confere os argumentos de um pedido ao controle de atitude.
+fn guide(c: &Command) -> Option<Guide> {
+    Some(match Cmd::from_u8(c.cmd)? {
+        Cmd::Point => Guide::Point(c.arg_u8().and_then(Pointing::from_u8)?),
+        Cmd::Turn => c.arg_axis().filter(|(_, v)| v.unsigned_abs() <= 18_000).map(|(a, v)| Guide::Turn { axis: a as usize, deg: v as f32 / 100.0 })?,
+        Cmd::Spin => c.arg_axis().map(|(a, v)| Guide::Spin { axis: a as usize, deg_s: v as f32 / 1000.0 })?,
+        Cmd::Translate => Guide::Translate(c.arg_vec()?.map(|v| v as f32 / 1000.0)),
+        Cmd::Burn => Guide::Burn(c.arg_f32().filter(|v| *v > 0.0 && *v <= 20_000.0)?),
+        Cmd::EngineCut => Guide::Cut,
+        Cmd::Undock => Guide::Undock,
+        _ => return None,
+    })
 }
 
 /// Passou da hora? Marca a próxima sem acumular atraso. O relógio dá a volta a cada 49 dias, e uma

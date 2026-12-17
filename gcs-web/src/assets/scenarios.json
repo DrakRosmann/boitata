@@ -14,6 +14,7 @@
   {"id": "cubesat", "group": "espaco", "preset": "nave", "place": "Alcântara, MA"},
   {"id": "observacao", "group": "espaco", "preset": "observacao", "place": "Alcântara, MA"},
   {"id": "motor_a_menos", "group": "espaco", "preset": "observacao", "place": "Alcântara, MA"},
+  {"id": "acoplagem", "group": "espaco", "preset": "capsula", "place": "Órbita baixa, 420 km"},
   {"id": "geo", "group": "espaco", "preset": "geo", "place": "Alcântara, MA"},
   {"id": "lua_passagem", "group": "espaco", "preset": "lua_passagem", "place": "Cabo Canaveral, EUA"},
   {"id": "lua", "group": "espaco", "preset": "lua", "place": "Alcântara, MA"},

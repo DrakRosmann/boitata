@@ -28,7 +28,7 @@ desktop junta tudo numa janela: veja [`desktop/`](desktop/).
 
 ## O que faz
 
-**Treinar.** Vinte e um cenários prontos: do primeiro foguete com motor C ao dia de vento forte, com o paraquedas que
+**Treinar.** Vinte e dois cenários prontos: do primeiro foguete com motor C ao dia de vento forte, com o paraquedas que
 não abre, o rádio que some ou uma falha surpresa; balões; e missões espaciais inteiras, da contagem à órbita baixa, à
 geoestacionária, à Lua, a Marte ou a Vênus. O lançador sobe da rampa, solta a nave em órbita, e um piloto
 automático faz as queimas, confere a rota e corrige. Dá para pausar, acelerar até um dia por segundo, pular para o próximo
@@ -81,6 +81,14 @@ conta e se a estação vai estar vendo a nave na hora.
 
 ![Passagem de um CubeSat sobre a estação](docs/img/orbita.jpg)
 
+**Pilotar.** Controle fino de uma nave, inspirado na tela da Crew Dragon: a vista do nariz em 3D, um anel com o erro e
+a velocidade de rolagem, arfagem e guinada, uma bola de horizonte e dois manches, um para empurrar e outro para girar,
+na tela ou no teclado. A nave também aponta sozinha para onde vai, para o Sol, para o chão ou para o porto. O cenário
+*Acoplar na estação* começa a 180 m do porto, com a nave torta; o painel diz quando os limites de contato estão
+cumpridos, e o piloto automático faz o resto se você pedir.
+
+![Chegando ao porto da estação, vista do nariz](docs/img/pilotar.jpg)
+
 **Analisar.** Gráficos, exportação em CSV e KML, diário de voos. Tudo o que passa pelo rádio é gravado e pode
 ser reproduzido. O computador de bordo também grava o voo inteiro na memória dele: depois do pouso, a estação baixa
 essa gravação pelo rádio, útil quando o sinal sumiu no meio.
@@ -107,6 +115,9 @@ fábrica, que é pública.
 * **Não há guiagem.** O programa não dirige foguete nenhum, e não vai passar a dirigir. Ele mede, prevê, abre
   paraquedas e comanda a ignição. O plano de manobras é só um plano: nada dele é enviado a uma nave de verdade. O
   piloto automático e a subida guiada existem só dentro do simulador.
+* **Pilotar só funciona no simulador, por enquanto.** Os comandos são do protocolo e vão assinados, mas o firmware
+  daqui não tem controle de atitude e os recusa. Uma nave de verdade precisa do controle dela, que os receba e mande
+  o pacote de atitude. A acoplagem é para treinar: a física é simplificada e a estação é inventada.
 * **O plano de manobras não serve para navegar uma nave de verdade.** As queimas contam como instantâneas, não
   há arrasto nem pressão da luz, e as posições da Lua e dos planetas erram até uns minutos de arco. Serve para
   escolher datas, motores e propelente, e para aprender.

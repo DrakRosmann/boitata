@@ -10,7 +10,7 @@ use crate::{geo, now_ms, orbit, Rng};
 use boitata_core::auth::Key;
 use boitata_core::fc::{FlightComputer, Gps, Outputs, Sensors, TxQueue};
 use boitata_core::log::{Medium, Recorder, BLOCK, WORD};
-use boitata_core::msg::{self, Class, Env, Space as SpaceTm, State, Trajectory};
+use boitata_core::msg::{self, Attitude, Class, Env, Space as SpaceTm, State, Target, Trajectory};
 use boitata_core::pad::{PadInputs, PadOutputs};
 use boitata_core::resume::{Snapshot, SIZE};
 use clap::ValueEnum;
@@ -71,6 +71,8 @@ pub struct Config {
     pub seed: u64,
     /// Nave com lançador: já começa em órbita, sem a subida.
     pub in_orbit: bool,
+    /// Já em órbita e a poucos metros de uma estação, para acoplar à mão.
+    pub dock: bool,
     /// Hora em que o mundo simulado começa, ms Unix (`None` = agora).
     pub date: Option<f64>,
 }
@@ -129,9 +131,7 @@ struct Craft {
     body: Body,
     look: f64,
     soc: f64,
-    rates: V3,
     wheels: V3,
-    err: f64,
     stored: f64,
     sent: f64,
     mode: State,
@@ -189,18 +189,19 @@ impl Sim {
             }
             Kind::Probe => World::Balloon(Balloon3 { pos: [0.0; 3], vel: [0.0; 3], up: true, flying: false, landed: false, burst_alt: p.balloon.burst_alt }),
             Kind::Spacecraft => {
-                let (m, orbit) = match p.space.launcher.as_ref().filter(|_| !a.in_orbit) {
+                let (m, orbit) = match p.space.launcher.as_ref().filter(|_| !a.in_orbit && !a.dock) {
                     Some(l) => (Mission::launch(&p.space, l, site, start + 600_000.0), None),
                     None => {
                         // Órbita que passa quase em cima da estação daqui a uns 5 min, para começar em visada.
                         let o = orbit::parking_over(&p.space.parking, (site.lat, site.lon), start as u64);
                         let (l1, l2) = orbit::tle_from_orbit(&o);
                         let (r, v) = orbit::Sat::from_tle("Simulada", &l1, &l2).ok().and_then(|s| s.teme(start)).ok_or_else(|| anyhow::anyhow!("órbita inicial impossível"))?;
-                        (Mission::orbiting(&p.space, astro::State { r, v }, start), Some(o))
+                        let s = astro::State { r, v };
+                        (if a.dock { Mission::approach(&p.space, s, start) } else { Mission::orbiting(&p.space, s, start) }, Some(o).filter(|_| !a.dock))
                     }
                 };
                 let network = orbit.is_none();
-                World::Space(Box::new(Craft { m, network, body: Body::new([0.0, 0.0, 1.0]), look: -90.0, soc: 78.0, rates: [3.2, -2.1, 4.0], wheels: [0.0; 3], err: 90.0, stored: 48_000.0, sent: 0.0, mode: State::Detumble, orbit }))
+                World::Space(Box::new(Craft { m, network, body: Body::new([0.0, 0.0, 1.0]), look: -90.0, soc: 78.0, wheels: [0.0; 3], stored: 48_000.0, sent: 0.0, mode: if a.dock { State::Nominal } else { State::Detumble }, orbit }))
             }
         };
         Ok(Sim { rng: Rng::new(a.seed), batt: 8.3, a, p, site, wind, world, t: 0.0, armed_at: None, fire_at: None, opened: [false; 2], gps_next: 0.0, gust: 0.0, start, last: Outputs::default(), state: State::Boot })
@@ -244,8 +245,15 @@ impl Sim {
         }
         if let World::Space(c) = &mut self.world
             && fc.state >= State::Detumble
+            && c.m.separated()
         {
-            c.mode = fc.state;
+            if c.mode != fc.state {
+                c.mode = fc.state;
+                c.m.set_mode(fc.state);
+            }
+            if let Some(g) = out.guide {
+                c.m.guide(g);
+            }
         }
     }
 
@@ -406,13 +414,14 @@ impl Sim {
                     State::Downlink => 6800.0,
                     _ => 2600.0,
                 };
-                let ease = |settle: f64| 1.0 - (-dt / settle).exp();
-                for i in 0..3 {
-                    c.rates[i] += (0.004 * self.rng.gauss() - c.rates[i]) * ease(if c.mode == State::Detumble { 18.0 } else { 40.0 });
-                    c.wheels[i] = (c.wheels[i] + (c.rates[i] * 40.0 + self.rng.gauss()) * dt.min(60.0)).clamp(-6000.0, 6000.0);
+                let w = c.m.gnc.w.map(f64::to_degrees);
+                for (wheel, w) in c.wheels.iter_mut().zip(w) {
+                    if c.m.gnc.wheels {
+                        *wheel = (*wheel + (w * 40.0 + self.rng.gauss()) * dt.min(60.0)).clamp(-6000.0, 6000.0);
+                    }
                 }
-                let spinning = norm(c.rates) > 0.5;
-                c.err += (if spinning { 60.0 } else { 0.12 } - c.err) * ease(15.0);
+                let noise = [(); 3].map(|_| self.rng.gauss() * 0.002);
+                let spinning = norm(w) > 0.5;
                 let solar = if lit { 8200.0 * if spinning { 0.45 } else { 0.95 } + 60.0 * self.rng.gauss() } else { 0.0 };
                 // Passos maiores que um eclipse: vale a média da volta.
                 let gain = if dt > 600.0 { 5000.0 } else { solar };
@@ -427,11 +436,20 @@ impl Sim {
                 }
                 s.space = Some(SpaceTm {
                     t_ms: 0, soc: c.soc as u8, sunlit: lit as u8, solar_mw: solar as u16, load_mw: load as u16,
-                    rate_x: (c.rates[0] * 100.0) as i16, rate_y: (c.rates[1] * 100.0) as i16, rate_z: (c.rates[2] * 100.0) as i16,
-                    point_err: (c.err * 100.0) as u16, wheel_x: c.wheels[0] as i16, wheel_y: c.wheels[1] as i16, wheel_z: c.wheels[2] as i16,
+                    rate_x: (w[0] * 100.0) as i16, rate_y: (w[1] * 100.0) as i16, rate_z: (w[2] * 100.0) as i16,
+                    point_err: (c.m.gnc.error() * 100.0) as u16, wheel_x: c.wheels[0] as i16, wheel_y: c.wheels[1] as i16, wheel_z: c.wheels[2] as i16,
                     stored_kb: c.stored as u32, sent_kb: c.sent as u32, panel_c: if lit { 48 } else { -22 }, boots: 3, antenna: 1,
                 });
-                if c.m.burning() {
+                let g = &c.m.gnc;
+                let ([qw, qx, qy, qz], [gw, gx, gy, gz]) = (g.q.pack(), g.goal.pack());
+                let [rate_x, rate_y, rate_z] = [0, 1, 2].map(|i| ((g.rate[i].to_degrees() + noise[i]) * 1000.0) as i16);
+                s.attitude = Some(Attitude { t_ms: 0, mode: g.mode as u8, qw, qx, qy, qz, gw, gx, gy, gz, rate_x, rate_y, rate_z, jets: g.jets });
+                s.target = c.m.station.as_ref().map(|st| {
+                    let (v, [pw, px, py, pz]) = (st.view(&c.m.s, g), st.port().0.pack());
+                    let ([x, y, z], [vx, vy, vz]) = (v.pos.map(|p| p as f32), v.vel.map(|p| p as f32));
+                    Target { t_ms: 0, state: st.state as u8, x, y, z, vx, vy, vz, pw, px, py, pz }
+                });
+                if c.m.burning() || g.jets >> 6 != 0 {
                     // Mudou de órbita: os elementos da partida já não valem.
                     c.orbit = None;
                 }

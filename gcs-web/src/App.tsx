@@ -10,6 +10,7 @@ import { AnalyzeView } from './views/AnalyzeView'
 import { FlyView } from './views/FlyView'
 import { LaunchView } from './views/LaunchView'
 import { OrbitView } from './views/OrbitView'
+import { PilotView } from './views/PilotView'
 import { PlanView } from './views/PlanView'
 import { SetupView } from './views/SetupView'
 
@@ -46,6 +47,7 @@ export default function App() {
       {v === 'fly' && <FlyView />}
       {v === 'plan' && <PlanView />}
       {v === 'orbit' && <OrbitView />}
+      {v === 'pilot' && <PilotView />}
       {v === 'setup' && <SetupView />}
       {v === 'analyze' && <AnalyzeView />}
       <ReplayBar />

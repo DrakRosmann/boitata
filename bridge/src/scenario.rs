@@ -23,6 +23,8 @@ pub struct Scenario {
     pub surprise: bool,
     /// Velocidade do tempo; 0 = automática.
     pub speed: f64,
+    /// Começa em órbita, perto de uma estação.
+    pub dock: bool,
 }
 
 impl Scenario {
@@ -41,7 +43,7 @@ pub fn scenarios() -> Vec<Scenario> {
     let clbi = ("Barreira do Inferno, RN", at(-5.9236, -35.1614, 45.0));
     let serrado = ("Campo aberto, GO", at(-15.8750, -49.2300, 780.0));
     let cape = ("Cabo Canaveral, EUA", at(28.5623, -80.5774, 3.0));
-    let s = |id, group, preset, (place, site): (&'static str, Site), wind, rail, fails: &[Fail], speed| Scenario { id, group, preset, place, site, wind, rail, fails: fails.to_vec(), surprise: false, speed };
+    let s = |id, group, preset, (place, site): (&'static str, Site), wind, rail, fails: &[Fail], speed| Scenario { id, group, preset, place, site, wind, rail, fails: fails.to_vec(), surprise: false, speed, dock: false };
     let calm = (90.0, 3.0);
     let up = (0.0, 0.0);
     vec![
@@ -60,6 +62,7 @@ pub fn scenarios() -> Vec<Scenario> {
         s("cubesat", "espaco", "nave", cla, calm, up, &[], 0.0),
         s("observacao", "espaco", "observacao", cla, calm, up, &[], 0.0),
         s("motor_a_menos", "espaco", "observacao", cla, calm, up, &[Fail::Engine], 0.0),
+        Scenario { dock: true, ..s("acoplagem", "espaco", "capsula", ("Órbita baixa, 420 km", cape.1), calm, up, &[], 1.0) },
         s("geo", "espaco", "geo", cla, calm, up, &[], 0.0),
         s("lua_passagem", "espaco", "lua_passagem", cape, calm, up, &[], 0.0),
         s("lua", "espaco", "lua", cla, calm, up, &[], 0.0),

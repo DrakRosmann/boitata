@@ -412,6 +412,32 @@ const falhas = await suite('Ponte + simulador', [
     await c.until(() => c.last.sim.sim.mission.autopilot, 3_000, 'piloto de volta')
   })],
 
+  ['pilotar: alinha, empurra, para e o piloto automático acopla', () => com({ preset: 'capsula', sim: ['--scenario', 'acoplagem'] }, async (s, c) => {
+    await c.until(() => c.t.craft && c.t.dock?.state === 'Free' && c.t.state === 'Nominal', 10_000, 'nave perto do porto')
+    igual([c.t.craft.mode, c.last.sim.sim.mission.autopilot, c.last.sim.sim.scenario], ['Manual', false, 'acoplagem'], 'começo')
+    verdade(Math.abs(c.t.dock.pos[0] - 180) < 2 && Math.abs(c.t.dock.vel[0]) < 0.05 && c.t.traj.r.length === 3, `de longe e parada: ${JSON.stringify(c.t.dock)}`)
+    // Modo que não existe, e empurrão que não cabe no pacote.
+    c.send({ cmd: 'point', mode: 'Sideways' })
+    c.send({ cmd: 'translate', v: [50, 0, 0] })
+    await c.until(() => c.texts.filter((t) => t.startsWith('ERRO')).length === 2, 3_000, 'recusas')
+    c.send({ cmd: 'point', mode: 'Dock' })
+    await c.until(() => c.t.craft.mode === 'Dock' && c.t.space.point_err < 0.2, 30_000, 'alinhada')
+    c.send({ cmd: 'translate', v: [0.3, 0, 0] })
+    await c.until(() => Math.abs(c.t.dock.vel[0] - 0.3) < 0.03, 10_000, 'andando para o porto')
+    c.send({ cmd: 'translate', v: [-c.t.dock.vel[0], 0, 0] })
+    await c.until(() => Math.abs(c.t.dock.vel[0]) < 0.02, 10_000, 'parada de novo')
+    c.send({ cmd: 'turn', axis: 1, deg: 5 })
+    await c.until(() => { const [a, b] = [c.t.craft.q, c.t.dock.q]; return Math.abs(2 * Math.acos(Math.min(1, Math.abs(a.reduce((x, v, i) => x + v * b[i], 0)))) * 57.29578 - 5) < 0.2 }, 15_000, 'cinco graus fora do porto')
+    c.send({ cmd: 'spin', axis: 0, rate: 1 })
+    await c.until(() => c.t.craft.mode === 'Manual' && Math.abs(c.t.craft.rate[0] - 1) < 0.05, 10_000, 'rolando')
+    c.send({ cmd: 'sim', do: { autopilot: true } })
+    c.send({ cmd: 'sim', do: { speed: 20 } })
+    await c.until(() => c.t.dock.state === 'Docked' && c.events.includes('Docked'), 60_000, 'acoplada')
+    await c.until(() => c.last.sim.sim.mission.status === 'done', 5_000, 'missão cumprida')
+    c.send({ cmd: 'uplink', name: 'Undock' })
+    await c.until(() => c.events.includes('Undocked') && c.t.dock.pos[0] > 0.5, 20_000, 'solta')
+  })],
+
   ['rastreador GPS simples (NMEA) aparece no mapa', async () => {
     const { createSocket } = await import('node:dgram')
     const s = await pilha({ veiculo: false })

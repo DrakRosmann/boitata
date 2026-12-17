@@ -48,6 +48,8 @@ O veículo simulado usa mais dois, `0x300` e `0x030`: veja [Controles do simulad
 | 10 | Memória | 5 s, no chão | `total u16, used u16, active u8`, depois até 16 vezes `n u16, first u16, blocks u16` (voo, primeiro bloco e quantos; tudo em blocos de 512 bytes) |
 | 11 | Trecho da gravação | a pedido | `block u16, part u8 (0 a 7), 64 bytes` |
 | 12 | Trajetória | nave, 4 Hz | `epoch_ms u64, x f64, y f64, z f64, vx f64, vy f64, vz f64, thrust_n f32, prop_kg f32, mass_kg f32, stage u8, engines u8` (TEME, km e km/s; `engines`: motores acesos, 255 = não se sabe; pacotes antigos não têm esse último byte) |
+| 13 | Atitude | nave, 5 Hz | `t_ms u32, mode u8, qw qx qy qz i16, gw gx gy gz i16, rate i16×3 (0,001°/s), jets u16` |
+| 14 | Porto | nave perto de uma estação, 5 Hz | `t_ms u32, state u8, x y z f32 (m), vx vy vz f32 (m/s), pw px py pz i16` |
 
 O eixo x do corpo aponta para o nariz, e o z, em pé na rampa, para o sul: sem bússola, é disso que sai o rumo
 `tilt_az` (0 = norte, 90 = leste). `alt` é a altura sobre a rampa; `alt_msl`, a do GPS. As cópias de um
@@ -70,7 +72,8 @@ ignorado (transônico), 7 apitando, 8 chave de fábrica, 9 carga útil ligada.
 8 apogeu, 9 e 10 piloto comandado e confirmado, 11 e 12 principal comandado e confirmado, 13 pouso,
 14 estouro do balão, 15 linha cortada, 16 mudou de modo, 17 bateria fraca, 18 temporizador de reserva,
 19 abertura à mão, 20 modo seguro, 21 reiniciou em voo e continuou (`arg` = fase retomada),
-22 coifa solta, 23 nave solta em órbita, 24 e 25 motor da nave aceso e apagado (`arg` = estágio). Depois de um 21 a
+22 coifa solta, 23 nave solta em órbita, 24 e 25 motor da nave aceso e apagado (`arg` = estágio),
+26 acoplada, 27 solta do porto, 28 encostou fora dos limites. Depois de um 21 a
 `sessão` muda, mas `t_ms` e `n` continuam de onde estavam.
 
 Exemplo: apogeu (evento 5, sequência 42) aos 18,25 s, com 1680,5 m e −0,25 m/s.
@@ -78,6 +81,22 @@ Exemplo: apogeu (evento 5, sequência 42) aos 18,25 s, com 1680,5 m e −0,25 m/
 ```
 05 09 03 c0 2a 02 10 01 09 47 4a 05 08 01 44 d2 10 03 be 80 01 03 25 11 00
 ```
+
+### Atitude e porto
+
+Os quatérnios levam do corpo da nave para o TEME, com cada parte multiplicada por 32767: `q` é onde ela está, `g` o
+alvo e `p` a atitude certa para entrar no porto. No corpo, x sai pelo nariz, y pela direita e z por baixo. Girar no
+sentido positivo é rolar para a direita (x), subir o nariz (y) e levar o nariz para a direita (z).
+
+No pacote do porto, x entra no porto, y vai para a direita e z para baixo. `x` é quanto falta para encostar, e `vx`
+positivo é a nave chegando.
+
+**mode:** 0 livre, 1 parada em relação às estrelas, 2 progrado, 3 retrógrado, 4 normal, 5 antinormal, 6 para cima,
+7 para o chão, 8 Sol, 9 Terra, 10 próxima queima, 11 porto, 12 à mão.
+
+**state do porto:** 0 livre, 1 acoplada, 2 encostou torto e voltou, 3 bateu.
+
+**jets (bit):** dois por eixo, o sentido positivo e o negativo. De 0 a 5 giram em x, y e z; de 6 a 11 empurram em x, y e z.
 
 ## Telecomando
 
@@ -96,12 +115,21 @@ Carga: `cmd u8, contador u32, argumentos, assinatura 8 bytes`.
 | 11 mudar de modo | nave | `u8` state |
 | 13 ler a gravação | veículo no chão | `first u16, count u8` (blocos) |
 | 14 apagar a gravação | veículo no chão | |
+| 15 apontar | nave | `u8` mode |
+| 16 girar o alvo | nave | `eixo u8, i16` (0,01°) |
+| 17 mudar o giro | nave | `eixo u8, i16` (0,001°/s) |
+| 18 empurrar | nave | `i16×3` (mm/s, eixos do corpo) |
+| 19 acender o motor | nave | `f32` (m/s) |
+| 20 apagar o motor, 21 soltar do porto | nave | |
 | 32 armar, 33 desarmar, 34 acender | caixa | |
 | 35 sirene | caixa | `u8` 0 ou 1 |
 
 **result:** 0 feito, 1 negado, 2 argumento inválido, 3 comando desconhecido.
 **reason:** 1 não está no chão, 2 não está armado, 3 faltam sensores, 4 sem continuidade, 5 bateria fraca,
 6 chave desligada, 7 fase errada, 8 inclinado demais, 9 ainda no chão, 10 não é para este veículo.
+
+Os comandos 15 a 21 só são aceitos por uma nave solta do lançador que tenha controle de atitude; sem ele, a resposta
+é *faltam sensores*. No modo seguro ela só aceita apontar e apagar o motor; enquanto estabiliza, só apagar o motor.
 
 ### Assinatura
 

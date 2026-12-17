@@ -9,7 +9,7 @@ use boitata_bridge::planner::{predict_apogee, predict_impact, predict_landing, S
 use boitata_bridge::profile::{Kind, Profile};
 use boitata_bridge::propulsion::{self, Burn};
 use boitata_core::frame::Packet;
-use boitata_core::msg::{self, deploy, flag, id, Ack, Class, Cmd, Env, Event, EventCode, LogInfo, Nav, Orbit, PadStatus, Param, Reason, Space, State, Status, Trajectory};
+use boitata_core::msg::{self, Attitude, Docking, Pointing, Target, deploy, flag, id, Ack, Class, Cmd, Env, Event, EventCode, LogInfo, Nav, Orbit, PadStatus, Param, Reason, Space, State, Status, Trajectory};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -58,6 +58,9 @@ pub struct Vehicle {
     pub space: Option<Space>,
     pub orbit: Option<Orbit>,
     pub trajectory: Option<Trajectory>,
+    pub craft: Option<Attitude>,
+    /// Porto à vista da nave, e quando a notícia dele chegou.
+    pub target: Option<(Target, Instant)>,
     /// Instante da decolagem, ms Unix, de quem manda a trajetória com a hora.
     liftoff_epoch: Option<f64>,
     /// Astro em volta do qual ela está, e o que já se contou dela lá.
@@ -115,6 +118,8 @@ impl Vehicle {
         let now = Instant::now();
         self.heard = self.heard.map(|_| now);
         self.pad_heard = self.pad_heard.map(|_| now);
+        // Só o que ainda valia continua valendo.
+        self.target = self.target.filter(|(_, at)| now.duration_since(*at) < Duration::from_secs(3)).map(|(t, _)| (t, now));
     }
     pub fn state(&self) -> Option<State> {
         self.status.and_then(|s| State::from_u8(s.state))
@@ -201,6 +206,7 @@ impl Vehicle {
                     if self.status.is_none_or(|o| o.session != s.session) {
                         news.push(News::Session { pad: false, session: s.session });
                         self.params.clear();
+                        (self.craft, self.target) = (None, None);
                         // Reiniciou na bancada: números e relógio recomeçam, e um evento novo pode
                         // ser igual a um velho. Em voo os dois continuam, e os eventos ainda repetidos
                         // pelo rádio já foram vistos.
@@ -245,6 +251,8 @@ impl Vehicle {
                     self.on_trajectory(j, &mut news);
                 }
             }
+            id::ATTITUDE => self.craft = Attitude::decode(b).or(self.craft),
+            id::TARGET => self.target = Target::decode(b).map(|a| (a, Instant::now())).or(self.target),
             id::LOG_INFO => news.extend(LogInfo::decode(b).map(News::LogInfo)),
             id::LOG_DATA => news.push(News::LogData(b.to_vec())),
             _ => {}
@@ -619,6 +627,18 @@ impl Vehicle {
                 "wheels": [s.wheel_x, s.wheel_y, s.wheel_z], "stored_kb": s.stored_kb, "sent_kb": s.sent_kb, "panel_c": s.panel_c, "boots": s.boots, "antenna": s.antenna != 0,
             })
         });
+        let quat = |q: [i16; 4]| q.map(|c| c as f64 / msg::Q as f64);
+        let rate = |r: i16| r as f64 / 1000.0;
+        let craft = self.craft.filter(|_| self.in_space()).map(|a| {
+            json!({
+                "t_ms": a.t_ms, "mode": Pointing::from_u8(a.mode).map(Pointing::name), "q": quat([a.qw, a.qx, a.qy, a.qz]), "goal": quat([a.gw, a.gx, a.gy, a.gz]),
+                "rate": [rate(a.rate_x), rate(a.rate_y), rate(a.rate_z)], "jets": a.jets,
+            })
+        });
+        // Sem notícia do porto por uns segundos: saiu de vista.
+        let dock = self.target.filter(|(_, at)| craft.is_some() && self.heard.is_some_and(|h| h.duration_since(*at) < Duration::from_secs(3))).map(|(t, _)| {
+            json!({"t_ms": t.t_ms, "state": Docking::from_u8(t.state).map(Docking::name), "pos": [t.x, t.y, t.z], "vel": [t.vx, t.vy, t.vz], "q": quat([t.pw, t.px, t.py, t.pz])})
+        });
         json!({
             "connected": self.connected(), "known": self.status.is_some() || self.tracker, "tracker": self.tracker,
             "kind": self.kind(), "state": self.state().map(State::name), "stage": s.stage, "armed": h,
@@ -635,10 +655,10 @@ impl Vehicle {
             "landing": land.map(|((la, lo), eta)| json!({"lat": la, "lon": lo, "eta": eta, "dist": site.map(|s| dist_bearing((s.lat, s.lon), (la, lo)).0)})),
             "impact": hit.map(|((la, lo), eta, v)| json!({"lat": la, "lon": lo, "eta": eta, "v": v, "dist": site.map(|s| dist_bearing((s.lat, s.lon), (la, lo)).0)})),
             "loss": if rx + lost > 0 { lost as f64 * 100.0 / (rx + lost) as f64 } else { 0.0 }, "rate": rx as f64 / 5.0, "received": self.received, "lost": self.lost,
-            "pad": pad, "env": env, "space": space,
+            "pad": pad, "env": env, "space": space, "craft": craft, "dock": dock,
             "prop": self.propulsion(p), "att": self.attitude(), "coast": self.coast(site, p),
             "q": self.q(), "max_q": self.max_q.0, "max_q_t": self.liftoff_ms.filter(|_| self.max_q.0 > 0.0).map(|t0| self.max_q.1.saturating_sub(t0) as f64 / 1000.0),
-            "traj": self.trajectory.map(|j| json!({"thrust": j.thrust_n, "prop": j.prop_kg, "mass": j.mass_kg, "stage": j.stage, "speed": astro::norm([j.vx, j.vy, j.vz])})),
+            "traj": self.trajectory.map(|j| json!({"ms": j.epoch_ms, "r": [j.x, j.y, j.z], "v": [j.vx, j.vy, j.vz], "thrust": j.thrust_n, "prop": j.prop_kg, "mass": j.mass_kg, "stage": j.stage, "speed": astro::norm([j.vx, j.vy, j.vz])})),
         })
     }
 }

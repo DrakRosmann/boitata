@@ -4,11 +4,15 @@
 //! do perfil e decide a próxima (`decide`); não guarda roteiro. Com o piloto desligado, a nave
 //! cumpre as queimas que vierem da estação, boas ou ruins.
 
+use crate::adcs::{Adcs, Around, Quat};
 use crate::ascent::{self, Ascent, Launcher, Target};
 use crate::astro::{self, aim, dominant, elements, from_node, frame, periapsis, position, propagate, relative, to_node, unit, Body, State, DAY};
+use crate::dock::Station;
 use crate::physics::{add, dot, norm, scale, sub, G0, V3};
 use crate::planner::Site;
 use crate::profile::{self, Mission as Goal, Space, SpaceStage};
+use boitata_core::fc::Guide;
+use boitata_core::msg::{Docking, Pointing, State as Mode};
 use std::sync::mpsc::{channel, Receiver};
 
 const GEO: f64 = 35_786.0;
@@ -65,6 +69,17 @@ impl Craft {
             self.stage += 1;
         }
         more
+    }
+    /// Tira dos tanques o que os propulsores pequenos gastam para dar `dv` m/s.
+    fn sip(&mut self, dv: f64) {
+        let m = self.mass();
+        // Motor sólido não divide o propelente: vale o do estágio seguinte.
+        if let Some(s) = self.stages.iter_mut().skip(self.stage).find(|s| !s.engine.solid && s.prop_kg > 0.0) {
+            s.prop_kg = (s.prop_kg - m * dv / (s.engine.isp_s.min(230.0) * G0)).max(0.0);
+        }
+    }
+    fn has_rcs(&self) -> bool {
+        self.stages.iter().skip(self.stage).any(|s| !s.engine.solid && s.prop_kg > 0.0)
     }
     /// Segundos para dar `dv` m/s; infinito se não der.
     pub fn seconds(&self, mut dv: f64) -> f64 {
@@ -169,6 +184,8 @@ enum Steer {
     /// Contra o movimento em volta do corpo, até o ponto mais alto da órbita cair a esta altura.
     /// O segundo número é a altura do ponto mais baixo, a manter quando a órbita é quase redonda.
     Brake(Body, f64, f64),
+    /// Para onde o nariz estiver: queima à mão.
+    Nose,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -462,6 +479,12 @@ pub struct Mission {
     pub nose: V3,
     /// Parar a queima no meio, uma vez.
     pub cutoff: bool,
+    /// Atitude, giro e propulsores pequenos.
+    pub gnc: Adcs,
+    /// Porto à vista, na aproximação.
+    pub station: Option<Station>,
+    /// Modo em que estava antes de virar para uma queima.
+    before: Option<Pointing>,
     space: Space,
     brain: Brain,
     order: Option<Order>,
@@ -503,6 +526,18 @@ pub fn schedule(space: &Space, site: Site, from: f64) -> (f64, Target, Option<as
     (t, Target { n: ascent::plane_from(site, inc, t), pe: p.perigee_km, ap: p.apogee_km }, planet)
 }
 
+/// Giro com que o lançador larga a nave, rad/s.
+const TUMBLE: V3 = [0.056, -0.037, 0.07];
+/// Com quanto tempo de antecedência a nave vira para a queima, ms.
+const TURN_AHEAD: f64 = 180_000.0;
+
+/// Recém-solta: girando, e já tentando parar.
+fn tumbling(s: &State, craft: &Craft) -> Adcs {
+    let mut c = Adcs::new(Quat::look(s.v, scale(s.r, -1.0)), TUMBLE, craft.mass() < 1500.0);
+    c.mode = Pointing::Hold;
+    c
+}
+
 impl Mission {
     /// Na rampa, com o lançador por baixo. `from`: antes disto não lança.
     pub fn launch(space: &Space, l: &Launcher, site: Site, from: f64) -> Mission {
@@ -520,10 +555,24 @@ impl Mission {
 
     /// Já em órbita.
     pub fn orbiting(space: &Space, s: State, ms: f64) -> Mission {
+        let craft = Craft::new(space);
+        let gnc = tumbling(&s, &craft);
         Mission {
-            ascent: None, craft: Craft::new(space), s, ms, auto: true, status: Status::Cruise, nodes: vec![], origin: (ms, s), rev: 0, thrust: 0.0, nose: unit(s.v), cutoff: false,
+            gnc, station: None, before: None, ascent: None, craft, s, ms, auto: true, status: Status::Cruise, nodes: vec![], origin: (ms, s), rev: 0, thrust: 0.0, nose: unit(s.v), cutoff: false,
             space: space.clone(), brain: Brain::new(space), order: None, burning: None, check: ms + 60_000.0, thinking: None, release: 25.0, sync: false, window: ms, from: ms,
         }
+    }
+
+    /// Solta atrás de uma estação, torta e fora do eixo do porto, com a mão de quem pilota no comando.
+    pub fn approach(space: &Space, s: State, ms: f64) -> Mission {
+        let mut m = Mission::orbiting(space, s, ms);
+        let (st, craft) = Station::near(s, [180.0, 14.0, -9.0]);
+        let tilt = [0.26, -0.19, 0.14];
+        m.gnc = Adcs::new(st.port().0.then(Quat::turn(tilt)), [0.0; 3], false);
+        (m.s, m.station, m.auto, m.origin) = (craft, Some(st), false, (ms, craft));
+        let a = m.around();
+        m.gnc.point(Pointing::Manual, &a);
+        m
     }
 
     /// Acendeu. Segurar a contagem não perde a janela: a hora de lançar é esta.
@@ -554,6 +603,10 @@ impl Mission {
         if self.thinking.is_some() {
             return 1.0;
         }
+        // Perto da estação, tudo acontece em metros.
+        if self.station.is_some() {
+            return 20.0;
+        }
         match self.status {
             Status::Pad => 1.0,
             Status::Climb => 30.0,
@@ -567,7 +620,9 @@ impl Mission {
         let x = match self.status {
             Status::Pad => 1.0,
             Status::Climb => 8.0,
+            _ if self.burning.is_some_and(|b| b.0.steer == Steer::Nose) => 1.0,
             Status::Done | Status::Failed => 60.0,
+            _ if self.station.is_some() => 1.0,
             _ => match (&self.burning, self.order) {
                 (Some((o, _)), _) => self.craft.seconds(o.dv).min(7200.0).max(40.0) / 8.0,
                 (None, Some(o)) => ((o.start - self.ms) / 1000.0 / 3.0).max(30.0),
@@ -579,7 +634,7 @@ impl Mission {
 
     /// Segundos até pouco antes do próximo acontecimento.
     pub fn jump(&self) -> f64 {
-        if !self.separated() || self.thinking.is_some() || self.status != Status::Cruise {
+        if !self.separated() || self.station.is_some() || self.thinking.is_some() || self.status != Status::Cruise {
             return 0.0;
         }
         match (&self.burning, self.order) {
@@ -612,7 +667,7 @@ impl Mission {
             self.nodes.clear();
             self.rev += 1;
             self.check = self.ms;
-            if on && self.status != Status::Failed && self.separated() {
+            if on && self.status != Status::Failed && self.separated() && self.station.as_ref().is_none_or(|s| s.state != Docking::Docked) {
                 self.status = Status::Cruise;
             }
         }
@@ -680,6 +735,7 @@ impl Mission {
                     self.ascent = None;
                     self.status = Status::Cruise;
                     self.s.v = add(self.s.v, scale(unit(self.s.v), 5e-4));
+                    self.gnc = tumbling(&self.s, &self.craft);
                     self.check = self.ms + 90_000.0;
                     self.origin = (self.ms, self.s);
                     self.rev += 1;
@@ -690,6 +746,148 @@ impl Mission {
             }
             return dt;
         }
+        let used = self.coast(dt);
+        self.steer(used);
+        used
+    }
+
+    /// O que há em volta da nave agora.
+    pub fn around(&self) -> Around {
+        let dir = |b: Body| unit(sub(position(b, self.ms), self.s.r));
+        let burn = match (&self.burning, self.order) {
+            (Some((o, _)), _) if o.steer != Steer::Nose => Some(self.nose),
+            (None, Some(Order { steer: Steer::Fixed(dv), .. })) => Some(unit(dv)),
+            _ => None,
+        };
+        Around { rel: relative(&self.s, self.body(), self.ms), sun: dir(Body::Sun), earth: dir(Body::Earth), burn, port: self.station.as_ref().map(|s| s.port().0) }
+    }
+
+    /// Atitude, propulsores pequenos e contato com a estação, depois que a nave andou `dt` segundos.
+    fn steer(&mut self, dt: f64) {
+        if dt <= 0.0 {
+            return;
+        }
+        // A estação anda junto, antes de qualquer conta entre as duas.
+        if let Some(st) = &mut self.station {
+            st.s = astro::advance(&st.s, self.ms - dt * 1000.0, self.ms);
+        }
+        let a = self.around();
+        // Antes de uma queima planejada a nave vira sozinha, e depois volta ao que fazia.
+        let soon = a.burn.is_some() && self.order.is_none_or(|o| o.start - self.ms < TURN_AHEAD);
+        if soon && self.before.is_none() && self.gnc.mode != Pointing::Burn {
+            self.before = Some(self.gnc.mode);
+            self.gnc.point(Pointing::Burn, &a);
+        } else if !soon && let Some(m) = self.before.take() {
+            self.gnc.point(m, &a);
+        }
+        if let Some(st) = &self.station {
+            if st.state == Docking::Docked {
+                (self.gnc.push, self.gnc.mode) = ([0.0; 3], Pointing::Dock);
+            } else if self.auto && st.state != Docking::Crashed {
+                if self.gnc.mode != Pointing::Dock {
+                    self.gnc.point(Pointing::Dock, &a);
+                }
+                if self.gnc.push == [0.0; 3] {
+                    self.gnc.push = st.guide(&self.s, &self.gnc);
+                }
+            }
+        }
+        let pushing = self.gnc.push != [0.0; 3];
+        let moved = self.gnc.step(dt, &a, self.craft.has_rcs());
+        self.s.v = add(self.s.v, scale(moved.dv, 1e-3));
+        // Uma nave pequena gira com rodas; numa grande, o braço é de uns 2 m.
+        self.craft.sip(norm(moved.dv) + if self.gnc.wheels { 0.0 } else { moved.spent * 0.55 });
+        if let Some(st) = &mut self.station {
+            let was = st.state;
+            st.touch(&mut self.s, &mut self.gnc, dt);
+            if st.state != was {
+                match st.state {
+                    Docking::Docked => self.status = Status::Done,
+                    Docking::Crashed => self.status = Status::Failed,
+                    _ => {}
+                }
+            }
+        }
+        if pushing && self.gnc.push == [0.0; 3] && self.station.is_none() {
+            // Mudou de órbita: o plano parte daqui.
+            self.replan();
+        }
+    }
+
+    fn replan(&mut self) {
+        self.origin = (self.ms, self.s);
+        self.rev += 1;
+        if !self.auto {
+            self.nodes.retain(|n| n.t > self.ms);
+            self.line_up();
+        }
+    }
+
+    /// O modo da nave diz para onde ela aponta enquanto ninguém pede outra coisa.
+    pub fn set_mode(&mut self, m: Mode) {
+        let p = match m {
+            Mode::Detumble => Pointing::Hold,
+            Mode::Safe => Pointing::Sun,
+            Mode::Science => Pointing::Nadir,
+            Mode::Downlink => Pointing::Earth,
+            _ => Pointing::Prograde,
+        };
+        let a = self.around();
+        self.before = None;
+        self.gnc.point(p, &a);
+        self.gnc.push = [0.0; 3];
+    }
+
+    /// Pedido da estação ao controle de atitude.
+    pub fn guide(&mut self, g: Guide) {
+        if !self.separated() || self.status == Status::Failed {
+            return;
+        }
+        let a = self.around();
+        let docked = self.station.as_ref().is_some_and(|s| s.state == Docking::Docked);
+        // Com as mãos no comando, o piloto automático sai. Longe da estação, só olhar para outro lado não o atrapalha;
+        // perto dela, só olhar para o porto, que é o que ele já faz.
+        if self.station.is_some() && g != Guide::Point(Pointing::Dock) || matches!(g, Guide::Translate(_) | Guide::Burn(_)) {
+            self.set_auto(false);
+        }
+        match g {
+            Guide::Undock => {
+                if let Some(s) = &mut self.station
+                    && s.undock(&mut self.s)
+                {
+                    self.status = Status::Cruise;
+                    self.gnc.point(Pointing::Dock, &a);
+                }
+            }
+            Guide::Cut => {
+                self.gnc.push = [0.0; 3];
+                if self.burning.is_some() {
+                    self.finish();
+                }
+            }
+            _ if docked => {}
+            Guide::Point(p) => {
+                self.before = None;
+                self.gnc.point(p, &a);
+            }
+            Guide::Turn { axis, deg } => self.gnc.turn(axis, deg as f64, &a),
+            Guide::Spin { axis, deg_s } => self.gnc.spin(axis, deg_s as f64, &a),
+            Guide::Translate(v) => {
+                for (p, v) in self.gnc.push.iter_mut().zip(v) {
+                    *p = (*p + v as f64).clamp(-20.0, 20.0);
+                }
+            }
+            Guide::Burn(dv) => {
+                if self.burning.is_none() {
+                    let dv = (dv as f64).min(self.craft.dv() * 0.9999);
+                    self.burning = Some((Order { start: self.ms, steer: Steer::Nose, dv }, dv));
+                }
+            }
+        }
+    }
+
+    /// Anda na trajetória, com as queimas.
+    fn coast(&mut self, dt: f64) -> f64 {
         self.thrust = 0.0;
         if self.status == Status::Failed && self.body_height() <= 0.0 {
             self.ms += dt * 1000.0;
@@ -698,7 +896,7 @@ impl Mission {
         if self.burning.is_some() {
             return self.burn(dt);
         }
-        if self.thinking.is_some() || (self.auto && self.order.is_none() && self.status == Status::Cruise && self.ms >= self.check) {
+        if self.thinking.is_some() || (self.auto && self.station.is_none() && self.order.is_none() && self.status == Status::Cruise && self.ms >= self.check) {
             self.think();
             // Enquanto pensa, o relógio quase para.
             if self.thinking.is_some() {
@@ -708,7 +906,7 @@ impl Mission {
         let mut end = self.ms + dt * 1000.0;
         if let Some(o) = self.order {
             end = end.min(o.start);
-        } else if self.auto && self.status == Status::Cruise {
+        } else if self.auto && self.station.is_none() && self.status == Status::Cruise {
             end = end.min(self.check.max(self.ms));
         }
         let from = self.ms;
@@ -751,6 +949,7 @@ impl Mission {
         while t < dt && !done {
             let h = (dt - t).min(1.0);
             let dir = match o.steer {
+                Steer::Nose => self.gnc.nose(),
                 Steer::Fixed(dv) => unit(dv),
                 Steer::Brake(b, ap, pe) => brake(&relative(&self.s, b, self.ms), b, ap, pe, self.craft.thrust() / self.craft.mass()),
             };
@@ -767,7 +966,7 @@ impl Mission {
             left -= a * used;
             self.thrust = self.craft.thrust();
             done = match o.steer {
-                Steer::Fixed(_) => left <= 1e-6,
+                Steer::Fixed(_) | Steer::Nose => left <= 1e-6,
                 Steer::Brake(b, ap, pe) => {
                     let e = elements(&relative(&self.s, b, self.ms), b);
                     // Passou muito do previsto: para antes de cair.
@@ -782,21 +981,30 @@ impl Mission {
         }
         self.burning = (!done).then_some((o, left));
         if done {
-            if self.craft.stages.get(self.craft.stage).is_some_and(|s| s.engine.solid) && o.dv > 100.0 {
-                self.craft.drop_stage();
-            }
-            self.check = self.ms + 60_000.0;
-            self.origin = (self.ms, self.s);
-            if self.auto {
-                self.nodes.clear();
-            } else {
-                self.nodes.remove(0);
-                self.nodes.retain(|n| n.t > self.ms);
-                self.line_up();
-            }
-            self.rev += 1;
+            self.burning = Some((o, left));
+            self.finish();
         }
         t.max(1e-3)
+    }
+
+    /// O motor apagou: confere a rota e prepara a queima seguinte.
+    fn finish(&mut self) {
+        let Some((o, _)) = self.burning.take() else { return };
+        if self.craft.stages.get(self.craft.stage).is_some_and(|s| s.engine.solid) && o.dv > 100.0 {
+            self.craft.drop_stage();
+        }
+        self.check = self.ms + 60_000.0;
+        self.origin = (self.ms, self.s);
+        if self.auto {
+            self.nodes.clear();
+        } else {
+            if o.steer != Steer::Nose && !self.nodes.is_empty() {
+                self.nodes.remove(0);
+            }
+            self.nodes.retain(|n| n.t > self.ms);
+            self.line_up();
+        }
+        self.rev += 1;
     }
 
     /// O destino tapa a nave para quem está na Terra.
@@ -911,5 +1119,115 @@ mod tests {
         let e = elements(&m.s, Body::Earth);
         // 100 m/s a 300 km levantam o outro lado uns 350 km.
         assert!((620.0..690.0).contains(&e.ap) && m.nodes.is_empty() && !m.burning(), "{e:?}");
+    }
+
+    fn circle(alt: f64, inc: f64) -> State {
+        let r = Body::Earth.radius() + alt;
+        let (s, c) = inc.to_radians().sin_cos();
+        State { r: [r, 0.0, 0.0], v: scale([0.0, c, s], (Body::Earth.mu() / r).sqrt()) }
+    }
+    fn capsule() -> Mission {
+        let p = presets().into_iter().find(|p| p.0 == "capsula").unwrap().1;
+        Mission::approach(&p.space, circle(420.0, 51.6), T)
+    }
+    fn seen(m: &Mission) -> crate::dock::View {
+        m.station.as_ref().unwrap().view(&m.s, &m.gnc)
+    }
+    fn run_for(m: &mut Mission, secs: f64) {
+        for _ in 0..(secs / 0.05) as usize {
+            m.step(0.05);
+        }
+    }
+
+    #[test]
+    fn perto_da_estacao_ninguem_se_mexe_sozinho() {
+        let mut m = capsule();
+        let v = seen(&m);
+        assert!((v.pos[0] - 180.0).abs() < 1.0 && norm(v.vel) < 0.02, "{v:?}");
+        run_for(&mut m, 120.0);
+        let w = seen(&m);
+        // Só a diferença de gravidade, centímetros por segundo depois de dois minutos.
+        assert!(norm(sub(w.pos, v.pos)) < 2.0 && norm(w.vel) < 0.03, "{w:?}");
+        // Alinha, empurra 0,5 m/s para a frente: chega nessa velocidade, e o propelente diminui.
+        let prop = m.craft.prop();
+        m.guide(Guide::Point(Pointing::Dock));
+        run_for(&mut m, 60.0);
+        assert!(m.gnc.error() < 0.05);
+        m.guide(Guide::Translate([0.5, 0.0, 0.0]));
+        run_for(&mut m, 10.0);
+        let w = seen(&m);
+        assert!((w.vel[0] - 0.5).abs() < 0.03 && m.craft.prop() < prop && m.craft.prop() > prop - 5.0, "{w:?}");
+    }
+
+    #[test]
+    fn apontar_para_o_porto_nao_tira_o_piloto_automatico() {
+        let mut m = capsule();
+        m.set_auto(true);
+        m.guide(Guide::Point(Pointing::Dock));
+        assert!(m.auto);
+        m.guide(Guide::Point(Pointing::Sun));
+        assert!(!m.auto);
+    }
+
+    #[test]
+    fn piloto_automatico_acopla() {
+        let mut m = capsule();
+        m.set_auto(true);
+        let mut t = 0.0;
+        while m.status == Status::Cruise && t < 3600.0 {
+            t += m.step(0.2);
+        }
+        println!("acoplou em {t:.0} s, {:?}", seen(&m));
+        assert!(m.status == Status::Done && t < 1200.0, "{t} {:?}", seen(&m));
+        run_for(&mut m, 60.0);
+        assert!(norm(seen(&m).pos) < 1e-3);
+        // Solta e se afasta.
+        m.guide(Guide::Undock);
+        assert!(m.status == Status::Cruise && !m.auto);
+        run_for(&mut m, 60.0);
+        assert!((2.0..6.0).contains(&seen(&m).pos[0]), "{:?}", seen(&m));
+    }
+
+    #[test]
+    fn chegar_depressa_bate_e_torto_volta() {
+        for (v, want) in [(3.0, Docking::Crashed), (0.4, Docking::Bounced)] {
+            let mut m = capsule();
+            m.set_auto(true);
+            // O piloto alinha; a vinte metros, alguém acelera.
+            let mut t = 0.0;
+            while seen(&m).pos[0] > 20.0 && t < 600.0 {
+                t += m.step(0.1);
+            }
+            m.guide(Guide::Translate([v, 0.0, 0.0]));
+            t = 0.0;
+            while m.station.as_ref().unwrap().state == Docking::Free && t < 200.0 {
+                t += m.step(0.05);
+            }
+            assert_eq!(m.station.as_ref().unwrap().state, want);
+            assert!(m.status == if want == Docking::Crashed { Status::Failed } else { Status::Cruise } && seen(&m).vel[0] < 0.0);
+        }
+    }
+
+    #[test]
+    fn queima_a_mao_para_o_lado_do_nariz() {
+        let p = presets().into_iter().find(|p| p.0 == "observacao").unwrap().1;
+        let mut m = Mission::orbiting(&p.space, circle(500.0, 97.0), T);
+        m.set_auto(false);
+        m.guide(Guide::Point(Pointing::Retrograde));
+        run_for(&mut m, 120.0);
+        assert!(m.gnc.error() < 0.1);
+        let before = elements(&m.s, Body::Earth).pe;
+        m.guide(Guide::Burn(20.0));
+        let mut t = 0.0;
+        while m.burning() {
+            t += m.step(0.2);
+        }
+        let e = elements(&m.s, Body::Earth);
+        // 20 m/s para trás baixam o outro lado da órbita uns 70 km.
+        assert!((60.0..80.0).contains(&(before - e.pe)) && t > 60.0, "{before} {e:?} {t}");
+        m.guide(Guide::Burn(20.0));
+        m.step(1.0);
+        m.guide(Guide::Cut);
+        assert!(!m.burning());
     }
 }

@@ -1,7 +1,9 @@
 //! Partes comuns da ponte e do veículo simulado.
 
+pub mod adcs;
 pub mod ascent;
 pub mod astro;
+pub mod dock;
 pub mod geo;
 pub mod mission;
 pub mod motor;

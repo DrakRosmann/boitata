@@ -10,7 +10,7 @@ import { bridgeError, cmdName, eventLevel, eventName, holdReason, reasonName, re
 import { setupTiles } from './tiles'
 import type { AscentMsg, Flight, FlightEvent, Hello, LatLon, LaunchMsg, OnboardMsg, OrbitMsg, ParamDef, Patch, Plan, ReplayState, ServerMessage, SimMsg, StationMsg, Telemetry, TrackPoint } from '../types'
 
-export type View = 'launch' | 'fly' | 'plan' | 'orbit' | 'setup' | 'analyze'
+export type View = 'launch' | 'fly' | 'plan' | 'orbit' | 'pilot' | 'setup' | 'analyze'
 export type Level = 'info' | 'ok' | 'warn' | 'error'
 export interface LogEntry { t: number; level: Level; text: string }
 
@@ -86,6 +86,8 @@ export interface MapApi {
   fit: (pts: LatLon[]) => void
 }
 
+/** Cenário que já começa com a nave perto do porto. */
+export const DOCKING = 'acoplagem'
 const MAX_SAMPLES = 60_000
 
 class Station {
@@ -308,6 +310,8 @@ class Station {
         this.emit('track')
         break
       case 'ack':
+        // Um toque no manche por vez: só interessa o que foi recusado.
+        if (m.result === 'Ok' && ['Point', 'Turn', 'Spin', 'Translate', 'EngineCut'].includes(m.cmd)) break
         this.addLog(m.result === 'Ok' ? 'ok' : 'error', `${cmdName(m.cmd)}: ${resultName(m.result)}${m.reason !== 'None' ? ` (${reasonName(m.reason)})` : ''}`)
         break
       case 'params':
@@ -334,8 +338,9 @@ class Station {
         this.sim = m.sim
         if (was && m.sim && was.run !== m.sim.run) {
           this.addLog('ok', tr('Simulador recomeçado'), true)
-          this.setView(m.sim.mission && m.sim.mission.status !== 'pad' ? 'orbit' : 'launch')
+          this.setView(m.sim.scenario === DOCKING ? 'pilot' : m.sim.mission && m.sim.mission.status !== 'pad' ? 'orbit' : 'launch')
         }
+        if (!was && m.sim?.scenario === DOCKING && (this.view === 'launch' || this.view === 'plan')) this.setView('pilot')
         if (was?.mission && m.sim?.mission && was.mission.status !== m.sim.mission.status) {
           if (m.sim.mission.status === 'done') this.addLog('ok', tr('Missão cumprida'), true)
           if (m.sim.mission.status === 'failed') this.addLog('error', tr('Missão perdida'))

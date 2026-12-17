@@ -119,6 +119,17 @@ refeita, se ainda houver propelente. Ele existe só no simulador. Mexer nas quei
 **Tempo.** Na viagem o relógio corre até dez dias por segundo e freia perto de cada acontecimento. A ponte usa o relógio do
 simulador para tudo o que é hora da missão; a contagem e os prazos de rádio seguem o relógio da parede.
 
+## Pilotar
+
+Os comandos de pilotagem seguem o caminho de todos os outros: a ponte assina, o computador de bordo confere o modo e
+os argumentos e só então os entrega ao controle de atitude, por `Outputs::guide`. No simulador esse controle é o
+[`adcs.rs`](../bridge/src/adcs.rs): guarda a atitude e o alvo, gira com aceleração e velocidade limitadas e diz que
+jatos estão acesos. [`dock.rs`](../bridge/src/dock.rs) tem a estação, a posição relativa ao porto, os limites de
+contato e a guiagem do piloto automático. Perto da estação o tempo não passa de 20×.
+
+Na interface, `lib/attitude.ts` faz as contas de atitude, `lib/pilot.ts` suaviza o que chega a 5 Hz e
+`lib/pilot-view.ts` desenha a vista do nariz em three.js. Sem WebGL os instrumentos continuam funcionando.
+
 ## Segurança da ponte
 
 Escuta só em `127.0.0.1`. Aberta na rede (`--ws 0.0.0.0:8775`), exige token; sem `--token`, gera um e mostra no

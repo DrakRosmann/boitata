@@ -120,7 +120,7 @@ impl Rig {
         }
         let key = key_from_phrase(&args.key);
         let start = std::time::Instant::now();
-        let config = Config { site, wind, rail, fail: vec![], no_pad_box: args.no_pad_box, release_after: args.release_after, loss: args.loss, seed: args.seed, in_orbit: args.in_orbit && scenario.is_none(), date: args.date };
+        let config = Config { site, wind, rail, fail: vec![], no_pad_box: args.no_pad_box, release_after: args.release_after, loss: args.loss, seed: args.seed, in_orbit: args.in_orbit && scenario.is_none(), dock: scenario.as_ref().is_some_and(|s| s.dock), date: args.date };
         let mut sim = Sim::new(config, profile.clone())?;
         sim.set_fails(fail);
         if args.one_station {

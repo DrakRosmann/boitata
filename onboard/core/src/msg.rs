@@ -25,6 +25,8 @@ pub mod id {
     pub const LOG_INFO: u16 = 10;
     pub const LOG_DATA: u16 = 11;
     pub const TRAJECTORY: u16 = 12;
+    pub const ATTITUDE: u16 = 13;
+    pub const TARGET: u16 = 14;
 }
 
 macro_rules! code_enum {
@@ -123,6 +125,10 @@ code_enum! {
         /// Motor da nave ligado e desligado (arg: estágio da nave).
         BurnStart = 24,
         BurnEnd = 25,
+        /// Prendeu no porto, soltou dele, ou encostou fora dos limites.
+        Docked = 26,
+        Undocked = 27,
+        HardContact = 28,
     }
 }
 
@@ -147,10 +153,48 @@ code_enum! {
         LogRead = 13,
         /// Apaga a gravação de bordo.
         LogErase = 14,
+        /// Nave: para onde apontar (arg: `Pointing`).
+        Point = 15,
+        /// Nave: gira o alvo num eixo do corpo (args: eixo u8, 0,01° i16).
+        Turn = 16,
+        /// Nave: muda a velocidade de giro num eixo do corpo (args: eixo u8, 0,001°/s i16).
+        Spin = 17,
+        /// Nave: empurra com os propulsores pequenos (args: x, y, z do corpo em mm/s, i16).
+        Translate = 18,
+        /// Nave: acende o motor principal para o lado do nariz (arg: m/s, f32).
+        Burn = 19,
+        /// Nave: apaga tudo o que estiver empurrando.
+        EngineCut = 20,
+        /// Nave: solta do porto.
+        Undock = 21,
         PadArm = 32,
         PadDisarm = 33,
         PadFire = 34,
         PadSiren = 35,
+    }
+}
+
+code_enum! {
+    /// Para onde a nave aponta o nariz (eixo x). O eixo z fica para baixo, na direção do astro.
+    Pointing {
+        /// Ninguém segura: continua girando como está.
+        Free = 0,
+        /// Parada em relação às estrelas.
+        Hold = 1,
+        Prograde = 2,
+        Retrograde = 3,
+        Normal = 4,
+        Antinormal = 5,
+        RadialOut = 6,
+        Nadir = 7,
+        Sun = 8,
+        Earth = 9,
+        /// Direção da próxima queima.
+        Burn = 10,
+        /// Alinhada com o porto da estação.
+        Dock = 11,
+        /// Parada, ou girando como mandaram, em relação ao horizonte local (LVLH).
+        Manual = 12,
     }
 }
 
@@ -421,6 +465,40 @@ impl Trajectory {
     }
 }
 
+/// Escala dos quaternions nas mensagens.
+pub const Q: f32 = 32_767.0;
+
+message! {
+    /// Atitude da nave, 5 Hz. Quaternions (w, x, y, z; escala `Q`) que levam do corpo ao referencial
+    /// do `Trajectory`: `q` é a de agora e `g`, a pedida. `rate` é o giro em relação ao referencial
+    /// do modo, em 0,001°/s no corpo. `jets`: propulsores acesos, dois bits por eixo (+ e −), primeiro
+    /// os de girar em x, y, z e depois os de empurrar.
+    Attitude {
+        t_ms: u32, mode: u8, qw: i16, qx: i16, qy: i16, qz: i16, gw: i16, gx: i16, gy: i16, gz: i16,
+        rate_x: i16, rate_y: i16, rate_z: i16, jets: u16,
+    }
+}
+
+message! {
+    /// O porto onde a nave vai acoplar, 5 Hz, visto do anel dela: metros e m/s nos eixos do porto
+    /// (x para dentro dele, y à direita, z para baixo). `x` positivo = ainda falta; `vx` positivo =
+    /// chegando. `p`: atitude da nave acoplada, como em `Attitude`.
+    Target {
+        t_ms: u32, state: u8, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, pw: i16, px: i16, py: i16, pz: i16,
+    }
+}
+
+code_enum! {
+    /// `Target::state`.
+    Docking {
+        Free = 0,
+        Docked = 1,
+        /// Encostou fora dos limites e voltou.
+        Bounced = 2,
+        Crashed = 3,
+    }
+}
+
 message! {
     /// Elementos médios (TEME, para o SGP4) da órbita da nave, a cada 10 s.
     Orbit {
@@ -512,6 +590,20 @@ impl Command {
     pub fn arg_param(&self) -> Option<(u8, f32)> {
         let mut r = R(&self.args);
         Some((r.u8()?, r.f32()?))
+    }
+    /// Argumentos do `Turn` e do `Spin`: eixo (0 a 2) e quanto.
+    pub fn arg_axis(&self) -> Option<(u8, i16)> {
+        let mut r = R(&self.args);
+        Some((r.u8().filter(|a| *a < 3)?, r.i16()?))
+    }
+    /// Argumentos do `Translate`.
+    pub fn arg_vec(&self) -> Option<[i16; 3]> {
+        let mut r = R(&self.args);
+        Some([r.i16()?, r.i16()?, r.i16()?])
+    }
+    /// Argumento do `Burn`.
+    pub fn arg_f32(&self) -> Option<f32> {
+        R(&self.args).f32().filter(|v| v.is_finite())
     }
 }
 

@@ -96,6 +96,17 @@ export interface SpaceNow {
   wheels: [number, number, number]; stored_kb: number; sent_kb: number; panel_c: number; boots: number; antenna: boolean
 }
 
+/** Atitude da nave: quaternions (w, x, y, z) do corpo para o referencial de `traj`; `rate` em °/s no
+ *  corpo, em relação ao referencial do modo; `jets`, um bit por propulsor (ver docs/protocolo.md). */
+export interface CraftNow {
+  t_ms: number; mode: Pointing | null; q: [number, number, number, number]; goal: [number, number, number, number]; rate: [number, number, number]; jets: number
+}
+export type Pointing = 'Free' | 'Hold' | 'Prograde' | 'Retrograde' | 'Normal' | 'Antinormal' | 'RadialOut' | 'Nadir' | 'Sun' | 'Earth' | 'Burn' | 'Dock' | 'Manual'
+/** O porto visto do anel da nave, nos eixos dele: m e m/s (x: quanto falta; à direita; para baixo). */
+export interface DockPort {
+  t_ms: number; state: 'Free' | 'Docked' | 'Bounced' | 'Crashed' | null; pos: [number, number, number]; vel: [number, number, number]; q: [number, number, number, number]
+}
+
 export interface Telemetry {
   t: number
   connected: boolean; known: boolean; tracker: boolean
@@ -117,9 +128,11 @@ export interface Telemetry {
   pad: Pad | null
   env: { temp: number | null; humidity: number | null; uv: number | null; radiation: number | null; light: number | null } | null
   space: SpaceNow | null
+  craft: CraftNow | null
+  dock: DockPort | null
   sat: SatNow | null
   /** O estado que o lançador ou a nave manda; `speed` é a inercial, km/s. */
-  traj: { thrust: number; prop: number; mass: number; stage: number; speed: number } | null
+  traj: { ms: number; r: [number, number, number]; v: [number, number, number]; thrust: number; prop: number; mass: number; stage: number; speed: number } | null
   prop: Propulsion | null
   att: Attitude | null
   /** Se o motor parar agora: apogeu do foguete (m, s) ou órbita do lançador (km, graus). */

@@ -4,7 +4,7 @@ use crate::{online, station, Shared};
 use boitata_bridge::motor::parse_eng;
 use boitata_bridge::simctl::SimCommand;
 use boitata_bridge::{profile::Kind, simulator::onboard_params};
-use boitata_core::msg::{Cmd, State};
+use boitata_core::msg::{Cmd, Pointing, State};
 use boitata_core::params::Params;
 use serde::Deserialize;
 use serde_json::json;
@@ -20,6 +20,13 @@ pub enum Command {
         arg: Option<u8>,
     },
     ParamSet { name: String, value: f32 },
+    /// Controle da nave: para onde apontar (nome do modo), girar o alvo, mudar o giro e empurrar.
+    /// Graus, °/s e m/s nos eixos do corpo.
+    Point { mode: String },
+    Turn { axis: u8, deg: f64 },
+    Spin { axis: u8, rate: f64 },
+    Translate { v: [f64; 3] },
+    Burn { dv: f32 },
     /// Manda ao veículo os parâmetros que saem do perfil (estágios e altitudes dos paraquedas).
     PushProfile,
     CountStart,
@@ -70,7 +77,7 @@ pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
             if matches!(cmd, Cmd::PadArm | Cmd::PadFire) {
                 return Err("a caixa de ignição só é acionada pela contagem".into());
             }
-            if matches!(cmd, Cmd::ParamSet | Cmd::LogRead | Cmd::LogErase) {
+            if matches!(cmd, Cmd::ParamSet | Cmd::LogRead | Cmd::LogErase | Cmd::Point | Cmd::Turn | Cmd::Spin | Cmd::Translate | Cmd::Burn) {
                 return Err("esse comando tem um pedido próprio na ponte".into());
             }
             let arg = match cmd {
@@ -79,6 +86,20 @@ pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
             };
             s.link.command(cmd, &arg)
         }
+        Command::Point { mode } => {
+            let m = Pointing::ALL.iter().find(|m| m.name() == mode).ok_or_else(|| format!("comando desconhecido: {mode}"))?;
+            s.link.command(Cmd::Point, &[*m as u8])
+        }
+        Command::Turn { axis, deg } => s.link.command(Cmd::Turn, &axis_args(axis, deg * 100.0)?),
+        Command::Spin { axis, rate } => s.link.command(Cmd::Spin, &axis_args(axis, rate * 1000.0)?),
+        Command::Translate { v } => {
+            let mut a = vec![];
+            for x in v {
+                a.extend(small(x * 1000.0)?.to_be_bytes());
+            }
+            s.link.command(Cmd::Translate, &a)
+        }
+        Command::Burn { dv } => s.link.command(Cmd::Burn, &dv.to_be_bytes()),
         Command::ParamSet { name, value } => set_param(s, &name, value),
         Command::PushProfile => {
             let p = s.station.lock().unwrap().profile.clone();
@@ -216,6 +237,16 @@ pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn small(v: f64) -> Result<i16, String> {
+    let v = v.round();
+    if v.is_finite() && v.abs() <= i16::MAX as f64 { Ok(v as i16) } else { Err("pedido grande demais para um comando só".into()) }
+}
+fn axis_args(axis: u8, v: f64) -> Result<Vec<u8>, String> {
+    let mut a = vec![axis];
+    a.extend(small(v)?.to_be_bytes());
+    Ok(a)
 }
 
 fn set_param(s: &Shared, name: &str, value: f32) -> Result<(), String> {

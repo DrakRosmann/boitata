@@ -31,7 +31,7 @@ struct Voo {
 impl Voo {
     fn new(preset: &str, fail: &[Fail]) -> Voo {
         let p = presets().into_iter().find(|p| p.0 == preset).unwrap().1;
-        let cfg = Config { site: SITE, wind: (90.0, 4.0), rail: (4.0, 90.0), fail: fail.to_vec(), no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: preset == "nave", date: None };
+        let cfg = Config { site: SITE, wind: (90.0, 4.0), rail: (4.0, 90.0), fail: fail.to_vec(), no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: preset == "nave", dock: preset == "capsula", date: None };
         let placa = Board::new(&p, DEFAULT_KEY, 1);
         let sessao = placa.fc.status().session;
         let mut v = Voo { sim: Sim::new(cfg, p).unwrap(), placa, sessao, tx: TxQueue::new(), counter: 0, eventos: vec![], atitude: vec![], vistos: vec![], apogeu: 0.0, pouso_v: 0.0 };
@@ -240,6 +240,53 @@ fn nave_para_o_giro_e_obedece_os_modos() {
 }
 
 #[test]
+fn pilotar_so_com_a_nave_pronta() {
+    let i = |v: i16| v.to_be_bytes().to_vec();
+    let eixo = |a: u8, v: i16| [vec![a], i(v)].concat();
+    let reto = |x: i16| [i(x), i(0), i(0)].concat();
+    let (parado, errado) = (msg::Reason::BadState as u8, msg::Reason::WrongVehicle as u8);
+    // Foguete não aponta; nave ainda girando não aceita nada além de apagar o motor.
+    let mut v = Voo::new("modelo", &[]);
+    assert_eq!(v.cmd(Cmd::Point, &[2]), (1, errado));
+    let mut v = Voo::new("nave", &[]);
+    assert_eq!(v.cmd(Cmd::Point, &[2]), (1, parado));
+    assert_eq!(v.cmd(Cmd::EngineCut, &[]), (0, 0));
+    v.run(300.0, |v| v.placa.fc.state == State::Nominal);
+    assert_eq!(v.cmd(Cmd::Point, &[msg::Pointing::Retrograde as u8]), (0, 0));
+    v.run(120.0, |_| false);
+    let g = &v.sim.mission().unwrap().gnc;
+    assert!(g.mode == msg::Pointing::Retrograde && g.error() < 0.1, "{} {}", g.mode.name(), g.error());
+    // Argumentos sem sentido.
+    for (c, a) in [(Cmd::Point, vec![99]), (Cmd::Turn, eixo(3, 100)), (Cmd::Turn, eixo(1, 19_000)), (Cmd::Translate, i(100)), (Cmd::Burn, (-1f32).to_be_bytes().to_vec()), (Cmd::Burn, f32::NAN.to_be_bytes().to_vec())] {
+        assert_eq!(v.cmd(c, &a), (2, 0), "{}", c.name());
+    }
+    // Em segurança, aponta, mas não empurra.
+    assert_eq!(v.cmd(Cmd::SetMode, &[State::Safe as u8]), (0, 0));
+    v.run(1.0, |_| false);
+    assert_eq!(v.sim.mission().unwrap().gnc.mode, msg::Pointing::Sun);
+    assert_eq!(v.cmd(Cmd::Translate, &reto(100)), (1, parado));
+    assert_eq!(v.cmd(Cmd::Burn, &2f32.to_be_bytes()), (1, parado));
+    assert_eq!(v.cmd(Cmd::Turn, &eixo(1, 250)), (0, 0));
+}
+
+#[test]
+fn acoplagem_pela_placa() {
+    let mut v = Voo::new("capsula", &[]);
+    v.run(2.0, |_| false);
+    assert_eq!(v.placa.fc.state, State::Nominal);
+    let t = v.sim.mission().unwrap();
+    assert!(!t.auto && t.gnc.error() < 0.1, "a mão de quem pilota manda: {}", t.gnc.error());
+    v.sim.mission_mut().unwrap().set_auto(true);
+    v.run(1500.0, |v| v.sim.mission().unwrap().status == Status::Done);
+    v.run(3.0, |_| false);
+    assert!(v.codigos().contains(&EventCode::Docked), "{:?}", v.codigos());
+    assert_eq!(v.cmd(Cmd::Undock, &[]), (0, 0));
+    v.run(30.0, |_| false);
+    assert!(v.codigos().contains(&EventCode::Undocked));
+    assert!(!v.codigos().contains(&EventCode::HardContact));
+}
+
+#[test]
 fn reinicio_em_voo_ainda_recupera() {
     for id in ["iniciante", "modelo", "alta_potencia", "universitario", "dois_estagios", "sondagem_leve", "sondagem", "balao"] {
         let v = Voo::new(id, &[Fail::Reset]).voar();
@@ -272,7 +319,7 @@ fn gravacao_de_bordo_tem_o_voo_inteiro() {
 fn missao(cenario: &str) -> (Vec<EventCode>, Board, Sim) {
     let s = boitata_bridge::scenario::find(cenario).unwrap();
     let p = s.profile();
-    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, date: Some(1_797_422_400_000.0) };
+    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, dock: s.dock, date: Some(1_797_422_400_000.0) };
     let mut placa = Board::new(&p, DEFAULT_KEY, 1);
     let mut sim = Sim::new(cfg, p).unwrap();
     sim.set_fails(s.fails);
@@ -308,7 +355,7 @@ fn missao(cenario: &str) -> (Vec<EventCode>, Board, Sim) {
 #[test]
 fn missoes_espaciais_do_chao_ao_destino() {
     use EventCode::*;
-    for s in boitata_bridge::scenario::scenarios().iter().filter(|s| s.group == "espaco") {
+    for s in boitata_bridge::scenario::scenarios().iter().filter(|s| s.group == "espaco" && !s.dock) {
         let (ev, placa, sim) = missao(s.id);
         let queimas = ev.iter().filter(|e| **e == BurnStart).count();
         println!("{}: {:?}, {queimas} queimas, {:.1} dias, {ev:?}", s.id, sim.mission().unwrap().status, sim.t() / 86_400.0);
@@ -325,7 +372,7 @@ fn missoes_espaciais_do_chao_ao_destino() {
 #[test]
 fn atitude_do_lancador_confere() {
     let s = boitata_bridge::scenario::find("cubesat").unwrap();
-    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, date: None };
+    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, dock: s.dock, date: None };
     let mut placa = Board::new(&s.profile(), DEFAULT_KEY, 1);
     let sessao = placa.fc.status().session;
     let mut sim = Sim::new(cfg, s.profile()).unwrap();
@@ -356,7 +403,7 @@ fn atitude_do_lancador_confere() {
 #[test]
 fn segundo_estagio_que_nao_acende_perde_a_missao() {
     let s = boitata_bridge::scenario::find("lua").unwrap();
-    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, date: None };
+    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, dock: s.dock, date: None };
     let mut sim = Sim::new(cfg, s.profile()).unwrap();
     sim.set_fails(vec![Fail::SecondStage]);
     sim.mission_mut().unwrap().ignite();

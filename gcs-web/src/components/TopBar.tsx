@@ -14,6 +14,7 @@ const TABS: { v: View; label: string; icon: () => React.JSX.Element }[] = [
   { v: 'fly', label: tr('Voo'), icon: Icon.map },
   { v: 'plan', label: tr('Planejar'), icon: Icon.pin },
   { v: 'orbit', label: tr('Órbita'), icon: Icon.orbit },
+  { v: 'pilot', label: tr('Pilotar'), icon: Icon.stick },
   { v: 'analyze', label: tr('Analisar'), icon: Icon.analyze },
   { v: 'setup', label: tr('Configurar'), icon: Icon.gear },
 ]

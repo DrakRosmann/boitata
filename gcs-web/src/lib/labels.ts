@@ -1,6 +1,6 @@
 // Nomes legíveis para os identificadores que vêm do veículo e da ponte.
 
-import type { Mission } from '../types'
+import type { Mission, Pointing } from '../types'
 import type { BodyId } from './astro'
 import { getLang, t, tk } from './i18n'
 
@@ -18,6 +18,7 @@ export const EVENT: Record<string, string> = {
   ModeChange: tk('Mudança de modo'), LowBattery: tk('Bateria baixa'), BackupTimer: tk('Temporizador de reserva'), ManualDeploy: tk('Abertura à mão'), SafeMode: tk('Entrou em modo seguro'),
   Fairing: tk('Coifa solta'), Separation: tk('Nave solta em órbita'), BurnStart: tk('Motor da nave aceso'), BurnEnd: tk('Motor da nave apagado'),
   Influence: tk('Entrou na gravidade de {b}'), Orbit: tk('Em órbita de {b}'), Flyby: tk('Passagem por {b}'), MaxQ: tk('Pressão máxima do ar'), Lost: tk('Não chega à órbita'),
+  Docked: tk('Acoplada'), Undocked: tk('Solta do porto'), HardContact: tk('Encostou fora dos limites'),
   Resumed: tk('Computador reiniciou em voo e continuou'),
 }
 export const CRITERION: Record<string, string> = {
@@ -44,6 +45,7 @@ export const WARNING: Record<string, string> = {
 export const CMD: Record<string, string> = {
   Ping: 'Ping', Arm: tk('Armar'), Disarm: tk('Desarmar'), Deploy: tk('Abrir paraquedas'), ParamSet: tk('Gravar parâmetro'), ParamList: tk('Ler parâmetros'), Buzzer: tk('Apito'),
   Zero: tk('Zerar altitude'), Reboot: tk('Reiniciar'), Cutdown: tk('Cortar a linha'), SetMode: tk('Mudar modo'), Payload: tk('Carga útil'), LogRead: tk('Ler a gravação de bordo'), LogErase: tk('Apagar a gravação de bordo'),
+  Point: tk('Apontar'), Turn: tk('Girar o alvo'), Spin: tk('Mudar o giro'), Translate: tk('Empurrar'), Burn: tk('Acender o motor'), EngineCut: tk('Apagar o motor'), Undock: tk('Soltar do porto'),
   PadArm: tk('Armar a caixa'), PadDisarm: tk('Desarmar a caixa'), PadFire: tk('Ignição'), PadSiren: tk('Sirene'),
 }
 export const RESULT: Record<string, string> = { Ok: tk('feito'), Denied: tk('recusado'), Invalid: tk('inválido'), Unknown: tk('comando desconhecido'), Timeout: tk('sem resposta do veículo') }
@@ -79,6 +81,7 @@ export const SCENARIO: Record<string, [string, string]> = {
   cubesat: [tk('CubeSat em órbita baixa'), tk('Lançador leve, da rampa à órbita em minutos.')],
   observacao: [tk('Satélite de observação'), tk('Órbita que passa sempre na mesma hora do dia.')],
   motor_a_menos: [tk('Um motor a menos'), tk('O lançador perde um motor na subida. Chega à órbita?')],
+  acoplagem: [tk('Acoplar na estação'), tk('A nave está torta, a 180 m do porto. Alinhe e chegue devagar.')],
   geo: [tk('Órbita geoestacionária'), tk('Do lançamento perto do equador a 35 786 km de altura.')],
   lua_passagem: [tk('Volta em torno da Lua'), tk('Passa por trás da Lua, sem frear, e segue.')],
   lua: [tk('Missão à Lua'), tk('Do lançamento à órbita da Lua, quatro dias de viagem.')],
@@ -90,13 +93,17 @@ export const PRESET: Record<string, string> = {
   modelo: tk('Modelo pequeno (motor C)'), alta_potencia: tk('Alta potência (K)'), universitario: tk('Foguete universitário de 3 km'), sondagem: tk('Foguete de sondagem, 2 estágios'),
   balao: tk('Sonda em balão, 30 km'), nave: tk('CubeSat em órbita baixa'),
   iniciante: tk('Primeiro foguete (motor C)'), dois_estagios: tk('Alta potência, dois estágios (L e K)'), sondagem_leve: tk('Sondagem leve, 55 km'),
-  observacao: tk('Observação da Terra, heliossíncrona'), geo: tk('Satélite geoestacionário'), lua: tk('Sonda em órbita da Lua'), lua_passagem: tk('Passagem pela Lua'),
+  observacao: tk('Observação da Terra, heliossíncrona'), capsula: tk('Cápsula tripulada'), geo: tk('Satélite geoestacionário'), lua: tk('Sonda em órbita da Lua'), lua_passagem: tk('Passagem pela Lua'),
   marte: tk('Sonda em órbita de Marte'), venus: tk('Sonda em órbita de Vênus'),
 }
 
 export const BODY_NAME: Record<BodyId, string> = { earth: t('Terra'), moon: t('Lua'), sun: t('Sol'), mars: t('Marte'), venus: t('Vênus') }
 export const MISSION: Record<Mission, string> = { earth: tk('Órbita da Terra'), geo: tk('Geoestacionária'), moon: tk('Lua'), mars: tk('Marte'), venus: tk('Vênus') }
 
+export const POINTING: Record<Pointing, string> = {
+  Free: tk('Livre'), Hold: tk('Parada nas estrelas'), Prograde: tk('Progrado'), Retrograde: tk('Retrógrado'), Normal: tk('Normal'), Antinormal: tk('Antinormal'),
+  RadialOut: tk('Para cima'), Nadir: tk('Para o chão'), Sun: tk('Sol'), Earth: tk('Terra'), Burn: tk('Queima'), Dock: tk('Porto'), Manual: tk('À mão'),
+}
 export const stateName = of(STATE)
 const ART: Record<BodyId, string> = { earth: 'da Terra', moon: 'da Lua', sun: 'do Sol', mars: 'de Marte', venus: 'de Vênus' }
 const BY: Record<BodyId, string> = { earth: 'pela Terra', moon: 'pela Lua', sun: 'pelo Sol', mars: 'por Marte', venus: 'por Vênus' }
@@ -118,4 +125,4 @@ export const presetName = of(PRESET)
 /** Mensagens da ponte que citam um critério ficam com o nome legível. */
 export const bridgeError = (m: string) => m.replace(/critério não atendido: (\w+)/, (_, id: string) => t('critério não atendido: {c}', { c: criterionName(id) }))
 /** Classe de evento para a cor da lista. */
-export const eventLevel = (c: string) => (c === 'LowBattery' || c === 'Resumed' || c === 'BackupTimer' || c === 'SafeMode' || c === 'ManualDeploy' || c === 'Lost' ? 'warn' : c === 'Landed' || c === 'DrogueOk' || c === 'MainOk' || c === 'Liftoff' || c === 'Separation' || c === 'Orbit' ? 'ok' : '')
+export const eventLevel = (c: string) => (c === 'LowBattery' || c === 'Resumed' || c === 'BackupTimer' || c === 'SafeMode' || c === 'ManualDeploy' || c === 'HardContact' || c === 'Lost' ? 'warn' : c === 'Landed' || c === 'DrogueOk' || c === 'MainOk' || c === 'Liftoff' || c === 'Separation' || c === 'Docked' || c === 'Orbit' ? 'ok' : '')
