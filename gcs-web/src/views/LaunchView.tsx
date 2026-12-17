@@ -130,7 +130,7 @@ function Window() {
       <h3>{tr('Hora de lançar')} {c && <span className={`tag ${c.ok ? 'go' : 'no'}`}>{c.ok ? tr('chega à órbita') : tr('não chega')}</span>}</h3>
       {a?.window && c ? <>
         <div className="vals">
-          <Stat k={tr('Melhor hora')} v={dateTime(a.window)} /><Stat k={tr('Falta')} v={a.window > now ? until(a.window - now) : '—'} />
+          <Stat k={tr('Melhor hora')} v={dateTime(a.window)} cls="when" /><Stat k={tr('Falta')} v={a.window > now ? until(a.window - now) : '—'} />
           <Stat k={tr('Órbita')} v={`${num(c.pe, 0)} × ${num(c.ap, 0)}`} u="km" /><Stat k={tr('Folga no segundo estágio')} v={num(c.left_dv, 0)} u="m/s" />
         </div>
         {pad && <p className="hint">{tr('No simulador, o relógio vai para essa hora quando o motor acende: pode contar sem pressa.')}</p>}

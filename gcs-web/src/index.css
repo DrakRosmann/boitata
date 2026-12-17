@@ -608,3 +608,5 @@ textarea.lines { resize: vertical; line-height: 1.6; display: block; }
 .scen .sub { margin: 14px 0 6px; } .scen .cx-kinds { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); } .scen .cx-kind { gap: 3px; padding: 10px 12px; } .scen .cx-kind small { color: var(--muted); font-size: 10.5px; }
 .cx-fields > .scen { max-height: min(46vh, 430px); overflow: auto; margin: 0 -6px; padding: 0 6px; }
 @media (max-width: 760px) { .simpanel { left: 8px !important; right: 8px !important; width: auto; } .pill.sim { display: flex; } }
+.val b.when { font-size: 14.5px; line-height: 1.75; white-space: nowrap; }
+@media (max-width: 1180px) { .simn { display: none; } }

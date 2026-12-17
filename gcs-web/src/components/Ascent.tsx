@@ -26,7 +26,7 @@ export function AscentPanel() {
         {!c.ok && <div className="pw crit"><b aria-hidden="true">✕</b><span>{tr('O lançador não chega à órbita pedida com esta nave. Use um lançador maior, uma órbita mais baixa ou menos massa.')}</span></div>}
         {c.ok && c.left_dv < 150 && <div className="pw warn"><b aria-hidden="true">!</b><span>{tr('Chega com pouca folga: um motor a menos e a missão se perde.')}</span></div>}
         <div className="vals">
-          <Stat k={tr('Hora de lançar')} v={dateTime(a.window!)} /><Stat k={tr('Em órbita em')} v={c.ok ? fmtDuration(c.marks.at(-1)?.t ?? 0) : '—'} />
+          <Stat k={tr('Hora de lançar')} v={dateTime(a.window!)} cls="when" /><Stat k={tr('Em órbita em')} v={c.ok ? fmtDuration(c.marks.at(-1)?.t ?? 0) : '—'} />
           <Stat k={tr('Órbita')} v={c.ok ? `${num(c.pe, 0)} × ${num(c.ap, 0)}` : '—'} u="km" /><Stat k={tr('Inclinação da órbita')} v={num(c.inc, 1)} u="°" />
           <Stat k={tr('Massa na rampa')} v={num(c.mass / 1000, 0)} u="t" /><Stat k={tr('Nave')} v={a.payload! >= 1000 ? num(a.payload! / 1000, 1) : num(a.payload!, 0)} u={a.payload! >= 1000 ? 't' : 'kg'} />
           <Stat k={tr('Empuxo/peso')} v={num(c.thrust_weight, 2)} /><Stat k={tr('Aceleração máxima')} v={num(c.max_g, 1)} u="g" />

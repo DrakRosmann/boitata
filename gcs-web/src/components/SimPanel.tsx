@@ -25,7 +25,7 @@ export function SimPill({ open, onClick }: { open: boolean; onClick: () => void 
   return (
     <>
       <button className="tb simplay" title={s.paused ? tr('Continuar') : tr('Pausar')} aria-label={s.paused ? tr('Continuar') : tr('Pausar')} onClick={() => send({ pause: !s.paused })}>{s.paused ? <Icon.play /> : <Icon.pause />}</button>
-      <button className={`pill sim ${s.paused ? 'paused' : ''}`} aria-haspopup="true" aria-expanded={open} title={tr('Controles do simulador')} onClick={onClick}>{tr('Simulador')} · {s.paused ? tr('pausado') : speedName(s.rate)}<Icon.chevron /></button>
+      <button className={`pill sim ${s.paused ? 'paused' : ''}`} aria-haspopup="true" aria-expanded={open} title={tr('Controles do simulador')} onClick={onClick}><span className="simn">{tr('Simulador')} ·</span> {s.paused ? tr('pausado') : speedName(s.rate)}<Icon.chevron /></button>
     </>
   )
 }
@@ -52,7 +52,7 @@ export function SimPanel({ close }: { close: () => void }) {
       <h4>{known ? tr(known[0]) : tr('Simulador')}</h4>
       {known && <p className="hint">{tr(known[1])}</p>}
       <div className="vals">
-        <Stat k={tr('Hora no simulador')} v={dateTime(s.epoch)} /><Stat k={tr('Velocidade do tempo')} v={s.paused ? tr('pausado') : speedName(s.rate)} />
+        <Stat k={tr('Hora no simulador')} v={dateTime(s.epoch)} cls="when" /><Stat k={tr('Velocidade do tempo')} v={s.paused ? tr('pausado') : speedName(s.rate)} />
         {m && <><Stat k={tr('Missão')} v={tr(STATUS[m.status] ?? m.status)} cls={m.status === 'failed' ? 'crit' : ''} /><Stat k={tr('Δv que sobra')} v={num(m.dv, 0)} u="m/s" /></>}
       </div>
       {m && m.status === 'cruise' && <div className="kv"><span>{m.burning ? tr('Motor aceso') : tr('Próxima queima')}</span><b>{m.burning ? '' : m.next ? tr('em {t}', { t: until(m.next - s.epoch) }) : tr('nenhuma')}</b></div>}

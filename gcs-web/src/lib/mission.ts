@@ -43,6 +43,7 @@ class Mission {
   private sent = 0
   private based = 0
   private body: A.BodyId | null = null
+  private lit = false
 
   get ready() { return this.t0 > 0 }
   get now() { return station.telem?.t ?? Date.now() }
@@ -88,6 +89,13 @@ class Mission {
       if (this.body && this.focus === this.body && this.time === null) { this.focus = s.body; this.near = false; this.fit++ }
       this.body = s.body
     }
+    const lit = !!station.sim?.mission?.burning
+    if (this.lit && !lit && !this.nodes.length && s?.r) {
+      // Motor apagado: mostra a órbita que ficou.
+      if (this.time === null) { this.near = false; this.fit++ }
+      this.rebase()
+    }
+    this.lit = lit
     if (!s || this.nodes.length || this.busy) return
     // Sem manobras, o ponto de partida é onde a nave está. Se ela mudou de órbita, atualiza já.
     const now = this.now

@@ -172,7 +172,7 @@ export function ManeuverDetails() {
     <div className="rp-b">
       {drift !== null && drift > 100 && <div className="pw warn"><b aria-hidden="true">!</b><span>{tr('A nave está a {d} de onde o plano previa.', { d: fmtKm(drift) })} <button className="btn" onClick={() => mission.rebase()}>{tr('Refazer a partir de agora')}</button></span></div>}
       {i >= 0 && <NodeCard key={mission.sel} i={i} info={info} spent={b.spent[i]} />}
-      <div className="rp-h static">{info ? tr('Órbita depois da queima {n}', { n: i + 1 }) : mission.nodes.length ? tr('Órbita final') : tr('Órbita atual')}<span className="sp" /><span className="tag">{BODY_NAME[shown.body]}</span></div>
+      <div className="rp-h static">{info ? tr('Órbita depois da queima {n}', { n: i + 1 }) : mission.nodes.length ? tr('Órbita final') : station.orbit?.planned ? tr('Órbita de partida') : tr('Órbita atual')}<span className="sp" /><span className="tag">{BODY_NAME[shown.body]}</span></div>
       <div className="vals">
         <Stat k={tr('Ponto mais baixo')} v={fmtKm(shown.el.pe)} cls={shown.el.pe < A.BODY[shown.body].air ? 'crit' : ''} /><Stat k={tr('Ponto mais alto')} v={shown.el.e < 1 ? fmtKm(shown.el.ap) : tr('escapa')} />
         {shown.body === 'earth' && shown.el.e < 1 ? <Stat k={tr('Inclinação da órbita')} v={num(shown.el.inc, 2)} u="°" /> : <Stat k={tr('Excentricidade')} v={num(shown.el.e, 3)} />}
