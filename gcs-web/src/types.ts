@@ -10,6 +10,7 @@ export interface Stage { dry_kg: number; motor: Motor; diameter_m: number; cd: n
 export type Kind = 'rocket' | 'probe' | 'spacecraft'
 
 export type Mission = 'earth' | 'geo' | 'moon' | 'mars' | 'venus'
+export interface Launcher { name: string; stages: { dry_kg: number; prop_kg: number; thrust_n: number; isp_s: number; isp_sl: number }[]; diameter_m: number; cd: number; fairing_kg: number }
 export interface Engine { name: string; thrust_n: number; isp_s: number }
 export interface SpaceStage { dry_kg: number; prop_kg: number; engine: Engine }
 /** Estado (TEME, km e km/s) e queimas em m/s: progrado, normal e radial. */
@@ -23,6 +24,8 @@ export interface Space {
   payload_kg: number
   stages: SpaceStage[]
   plan: SavedPlan | null
+  /** Quem põe a nave na órbita de partida; sem ele, ela já está lá. */
+  launcher: Launcher | null
 }
 
 export interface Profile {
@@ -80,6 +83,8 @@ export interface Look { az: number; el: number; range_km: number; range_rate: nu
 export interface SatNow {
   r: [number, number, number]; v: [number, number, number]
   lat: number; lon: number; alt_km: number; speed: number; sunlit: boolean
+  /** Astro que manda ali, altura e velocidade em relação a ele, km e km/s. */
+  body: 'earth' | 'moon' | 'sun' | 'mars' | 'venus'; height: number; rel_speed: number
   look: Look | null; doppler: number | null; freq_mhz: number; next_aos: number | null; next_los: number | null
 }
 export interface Pad {
@@ -94,7 +99,7 @@ export interface SpaceNow {
 export interface Telemetry {
   t: number
   connected: boolean; known: boolean; tracker: boolean
-  kind: Kind | null; state: string | null; stage: number; armed: boolean
+  kind: Kind | 'launcher' | null; state: string | null; stage: number; armed: boolean
   gps: boolean; baro: boolean; imu: boolean; logging: boolean
   low_batt: boolean; lockout: boolean; buzzer: boolean; default_key: boolean; payload_on: boolean
   deploy: { drogue_cmd: boolean; main_cmd: boolean; drogue_ok: boolean; main_ok: boolean; drogue_ready: boolean; main_ready: boolean }
@@ -116,7 +121,7 @@ export interface Telemetry {
   link: { down: string | null; rx_bytes: number; errors: number }
 }
 
-export interface FlightEvent { n: number; t_ms: number; t: number | null; code: string; arg: number; alt: number; vz: number; at: number }
+export interface FlightEvent { n: number; t_ms: number; t: number | null; code: string; arg: number; alt: number; vz: number; at: number; body?: SatNow['body'] | null }
 /** [s de bordo, lat, lon, altura, velocidade vertical] */
 export type TrackPoint = [number, number, number, number, number]
 
@@ -149,7 +154,25 @@ export interface Flight {
 
 export interface ReplayState { file: string; t: number; duration: number; speed: number; paused: boolean; start_ms: number }
 export interface ParamDef { name: string; default: number; min: number; max: number }
-export interface Hello { bridge: string; version: string; link: string; replay: boolean; log_file: string | null; presets: { id: string; profile: Profile }[]; motors: Motor[]; engines: Engine[] }
+export interface Hello { bridge: string; version: string; link: string; replay: boolean; log_file: string | null; presets: { id: string; profile: Profile }[]; motors: Motor[]; engines: Engine[]; launchers: Launcher[]; scenarios: ScenarioInfo[] }
+
+export interface ScenarioInfo { id: string; group: string; preset: string; place: string }
+/** O que o simulador conta de si (ver bridge/src/simctl.rs). */
+export interface SimMsg {
+  run: number; scenario: string | null; epoch: number; rate: number; speed: number; paused: boolean; fails: string[]; wind: [number, number]
+  mission: {
+    status: 'pad' | 'climb' | 'cruise' | 'done' | 'failed'; autopilot: boolean; network: boolean; contact: boolean; burning: boolean
+    window: number; from: number; next: number | null; dv: number; rev: number; plan: SavedPlan | null
+  } | null
+}
+/** Subida prevista do lançador; vazia sem lançador. */
+export interface AscentMsg {
+  window?: number; payload?: number
+  climb?: {
+    ok: boolean; points: [number, number, number, number, number][]; marks: { t: number; code: string; alt: number; v: number }[]; drops: [string, number, number][]
+    max_q: number; max_g: number; left_kg: number; left_dv: number; mass: number; thrust_weight: number; pe: number; ap: number; inc: number
+  }
+}
 
 export type ServerMessage =
   | ({ type: 'hello' } & Hello)
@@ -168,6 +191,8 @@ export type ServerMessage =
   | ({ type: 'onboard' } & OnboardMsg)
   | { type: 'flights'; flights: Flight[] }
   | ({ type: 'replay' } & ReplayState)
+  | { type: 'sim'; sim: SimMsg | null }
+  | ({ type: 'ascent' } & AscentMsg)
   | { type: 'notice'; key: string; names: string[] }
   | { type: 'error'; message: string }
 

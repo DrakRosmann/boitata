@@ -18,6 +18,7 @@ Com Rust e Node.js 22:
 
 ```bash
 ./iniciar-teste.sh                                     # Linux e macOS
+./iniciar-teste.sh --scenario lua                      # missão à Lua, do lançamento à órbita
 ./iniciar-teste.sh --preset balao --time-scale 10      # balão, dez vezes mais rápido
 iniciar-teste.bat                                      # Windows
 ```
@@ -26,6 +27,16 @@ No Linux a ponte precisa da `libudev` (`libudev-dev` no Debian e Ubuntu, `system
 desktop junta tudo numa janela: veja [`desktop/`](desktop/).
 
 ## O que faz
+
+**Treinar.** Vinte e um cenários prontos: do primeiro foguete com motor C ao dia de vento forte, com o paraquedas que
+não abre, o rádio que some ou uma falha surpresa; balões; e missões espaciais inteiras, da contagem à órbita baixa, à
+geoestacionária, à Lua, a Marte ou a Vênus. O lançador sobe da rampa, solta a nave em órbita, e um piloto
+automático faz as queimas, confere a rota e corrige. Dá para pausar, acelerar até um dia por segundo, pular para o próximo
+acontecimento, provocar falhas no meio do voo ou desligar o piloto automático e voar com o seu plano.
+
+![Subida rumo à Lua, com a curva prevista e onde caem o primeiro estágio e a coifa](docs/img/subida.jpg)
+
+![Sonda chegando à órbita da Lua](docs/img/lua.jpg)
 
 **Lançar.** Contagem regressiva com esperas programadas, lista de verificação e votação GO ou NO-GO. A
 estação confere sozinha telemetria, sensores, bateria, GPS, vento, rajada, continuidade, inclinação e
@@ -40,7 +51,8 @@ funciona sem internet se for baixado antes.
 **Planejar.** Até quatro estágios, curvas de motor em `.eng` (as do ThrustCurve.org), paraquedas, vento por camadas
 digitado ou previsto, e 150 voos sorteados para mostrar onde o foguete pousa e onde cai sem paraquedas, com a
 velocidade e a energia do impacto. Há motores genéricos das classes A a O e modelos prontos, do primeiro
-foguete com motor C à sonda em órbita de Marte.
+foguete com motor C à sonda em órbita de Marte. Para uma nave, escolha o lançador: a tela mostra a hora de lançar, a
+curva da subida, a folga de propelente e onde caem as partes.
 
 ![Pouso previsto, em laranja, e queda sem paraquedas, em vermelho](docs/img/planejar.jpg)
 
@@ -86,7 +98,8 @@ fábrica, que é pública.
 ## Limites e segurança
 
 * **Não há guiagem.** O programa não dirige foguete nenhum, e não vai passar a dirigir. Ele mede, prevê, abre
-  paraquedas e comanda a ignição. O plano de manobras é só um plano: nada dele é enviado à nave.
+  paraquedas e comanda a ignição. O plano de manobras é só um plano: nada dele é enviado a uma nave de verdade. O
+  piloto automático e a subida guiada existem só dentro do simulador.
 * **O plano de manobras não serve para navegar uma nave de verdade.** As queimas contam como instantâneas, não
   há arrasto nem pressão da luz, e as posições da Lua e dos planetas erram até uns minutos de arco. Serve para
   escolher datas, motores e propelente, e para aprender.
@@ -101,7 +114,7 @@ fábrica, que é pública.
   sistema de lançamento do seu clube.
 * **A previsão é um modelo de ponto.** Não calcula centro de pressão, estabilidade nem resistência da
   estrutura. Use o OpenRocket ou outro programa do tipo para projetar.
-* **Os motores que vêm com o programa são inventados**, com valores típicos de cada classe. Importe a curva do motor
+* **Os motores e os lançadores que vêm com o programa são inventados**, com valores típicos de cada classe. Importe a curva do motor
   que você vai usar.
 * **A telemetria não é cifrada nem autenticada.** Só os comandos são assinados.
 * **A lei é sua responsabilidade.** Lançar foguetes e balões exige autorização do espaço aéreo (no

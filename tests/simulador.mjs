@@ -389,7 +389,7 @@ const falhas = await suite('Ponte + simulador', [
 
   ['treino: quem mexe no plano assume a nave', () => com({ preset: 'lua', sim: ['--in-orbit', '--time-scale', '1'] }, async (s, c) => {
     c.send({ cmd: 'config_set', patch: { profile: c.last.hello.presets.find((p) => p.id === 'lua').profile, site: SITE } })
-    await c.until(() => c.last.sim?.sim?.mission?.autopilot && c.t.sat?.r, 10_000, 'piloto automático')
+    await c.until(() => c.last.station.profile.kind === 'spacecraft' && c.last.sim?.sim?.mission?.autopilot && c.t.sat?.r, 10_000, 'piloto automático')
     const { r, v } = c.t.sat
     const p = c.last.station.profile
     const nodes = [{ t: c.t.t + 400_000, dv: [100, 0, 0] }]

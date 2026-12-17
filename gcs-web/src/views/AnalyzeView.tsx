@@ -5,7 +5,7 @@ import { Chart } from '../components/Chart'
 import { Confirm, Stat } from '../components/Fields'
 import { Icon } from '../components/Icons'
 import { download, toCsv, toKml } from '../lib/export'
-import { dateTime, fmtDist, fmtDuration } from '../lib/format'
+import { dateTime, fmtDist, fmtDuration, tPlus, until } from '../lib/format'
 import { num, t as tr } from '../lib/i18n'
 import { eventName } from '../lib/labels'
 import { station, useChannels } from '../lib/store'
@@ -36,13 +36,17 @@ function ThisFlight() {
   const from = all || t0 === null ? -Infinity : t0 - 3
   const to = all || !land ? Infinity : land.t_ms / 1000 + 5
   const s = station.samples.filter((x) => x.t >= from && x.t <= to)
-  const marks = station.events.map((e) => ({ x: e.t_ms / 1000 - base, label: eventName(e.code) }))
-  const pick = (f: (x: (typeof s)[number]) => number) => s.map((x) => [x.t - base, f(x)] as [number, number])
+  // Uma viagem de dias não se lê em segundos.
+  const long = (s.at(-1)?.t ?? 0) - (s[0]?.t ?? 0)
+  const [k, time] = long > 172_800 ? [86_400, 'd'] : long > 14_400 ? [3600, 'h'] : [1, 's']
+  const marks = station.events.map((e) => ({ x: (e.t_ms / 1000 - base) / k, label: eventName(e.code, e.body) }))
+  const pick = (f: (x: (typeof s)[number]) => number) => s.map((x) => [(x.t - base) / k, f(x)] as [number, number])
   const name = `${station.station?.profile.name ?? 'voo'}-${new Date().toISOString().slice(0, 16).replaceAll(':', '')}`.replaceAll(/[^\w.-]+/g, '_')
   const t = station.telem
   const pl = station.plan
+  const craft = t?.kind === 'launcher' || t?.kind === 'spacecraft'
   const charts = [
-    { title: tr('Altura'), unit: 'm', f: (x: (typeof s)[number]) => x.alt, d: 0, zero: true, plan: true },
+    craft ? { title: tr('Altura'), unit: 'km', f: (x: (typeof s)[number]) => x.alt / 1000, d: 0, zero: true } : { title: tr('Altura'), unit: 'm', f: (x: (typeof s)[number]) => x.alt, d: 0, zero: true, plan: true },
     { title: tr('Velocidade vertical'), unit: 'm/s', f: (x: (typeof s)[number]) => x.vz, d: 1 },
     { title: tr('Aceleração medida'), unit: 'g', f: (x: (typeof s)[number]) => x.g, d: 1, zero: true },
     { title: tr('Inclinação'), unit: '°', f: (x: (typeof s)[number]) => x.tilt, d: 0, zero: true },
@@ -52,7 +56,7 @@ function ThisFlight() {
   return (
     <>
       <h2>{tr('Este voo')}</h2>
-      <p className="desc">{t0 === null ? tr('Ainda não houve decolagem. Os gráficos mostram o que chegou desde que esta tela abriu.') : tr('Tempo em segundos desde a decolagem. As linhas verticais são os eventos.')}</p>
+      <p className="desc">{t0 === null ? tr('Ainda não houve decolagem. Os gráficos mostram o que chegou desde que esta tela abriu.') : tr('Tempo desde a decolagem. As linhas verticais são os eventos.')}</p>
       <div className="brow">
         <button className="btn" disabled={!s.length} onClick={() => download(`${name}.csv`, toCsv(s.map((x) => ({ ...x, t: x.t - base }))), 'text/csv')}><Icon.download />CSV</button>
         <button className="btn" disabled={station.track.length < 2} onClick={() => download(`${name}.kml`, toKml(station.station?.profile.name ?? 'Boitatá', station.track, station.events, station.station?.site?.elev ?? 0, eventName), 'application/vnd.google-earth.kml+xml')}><Icon.download />KML (Google Earth)</button>
@@ -61,10 +65,10 @@ function ThisFlight() {
       </div>
       {t0 !== null && (
         <div className="sumgrid">
-          <div className="scard"><h4>{tr('Apogeu')}</h4><b>{fmtDist(t?.max_alt ?? 0)}</b>{pl && <small>{tr('previsto {a}', { a: fmtDist(pl.apogee) })}</small>}</div>
-          <div className="scard"><h4>{tr('Velocidade máxima')}</h4><b>{num(t?.max_v ?? 0, 0)}<small>m/s</small></b>{pl && pl.max_v > 0 && <small>{tr('previsto {a}', { a: `${num(pl.max_v, 0)} m/s` })}</small>}</div>
-          <div className="scard"><h4>{tr('Aceleração máxima')}</h4><b>{num(t?.max_g ?? 0, 1)}<small>g</small></b><small>{tr('inclui o tranco do paraquedas')}</small></div>
-          <div className="scard"><h4>{tr('Duração')}</h4><b>{t?.t_flight != null ? fmtDuration(t.t_flight) : '—'}</b>{pl && <small>{tr('previsto {a}', { a: fmtDuration(pl.flight_s) })}</small>}</div>
+          {!craft && <><div className="scard"><h4>{tr('Apogeu')}</h4><b>{fmtDist(t?.max_alt ?? 0)}</b>{pl && <small>{tr('previsto {a}', { a: fmtDist(pl.apogee) })}</small>}</div>
+          <div className="scard"><h4>{tr('Velocidade máxima')}</h4><b>{num(t?.max_v ?? 0, 0)}<small>m/s</small></b>{pl && pl.max_v > 0 && <small>{tr('previsto {a}', { a: `${num(pl.max_v, 0)} m/s` })}</small>}</div></>}
+          <div className="scard"><h4>{tr('Aceleração máxima')}</h4><b>{num(t?.max_g ?? 0, 1)}<small>g</small></b>{!craft && <small>{tr('inclui o tranco do paraquedas')}</small>}</div>
+          <div className="scard"><h4>{tr('Duração')}</h4><b>{t?.t_flight != null ? until(t.t_flight * 1000) : '—'}</b>{pl && <small>{tr('previsto {a}', { a: fmtDuration(pl.flight_s) })}</small>}</div>
         </div>
       )}
       {table ? (
@@ -75,12 +79,12 @@ function ThisFlight() {
         <div className="charts">
           {charts.map((c) => {
             const real = { name: tr('medido'), slot: 1 as const, pts: pick(c.f) }
-            const plan = c.plan && t0 !== null && pl ? [{ name: tr('previsto'), slot: 2 as const, pts: pl.track.map((p) => [p.t, p.alt] as [number, number]) }] : []
-            return <Chart key={c.title} title={c.title} unit={c.unit} digits={c.d} zero={c.zero} span={c.span} series={[...plan, real]} marks={marks} />
+            const plan = c.plan && t0 !== null && pl ? [{ name: tr('previsto'), slot: 2 as const, pts: pl.track.map((p) => [p.t / k, p.alt] as [number, number]) }] : []
+            return <Chart time={time} key={c.title} title={c.title} unit={c.unit} digits={c.d} zero={c.zero} span={c.span} series={[...plan, real]} marks={marks} />
           })}
         </div>
       )}
-      {station.events.length > 0 && <div className="evlist">{station.events.map((e) => <div key={`${e.n}-${e.t_ms}`}><span className="t">{e.t === null ? '' : `T+${num(e.t, 1)} s`}</span><span /><span>{eventName(e.code)} · {fmtDist(e.alt)} · {num(e.vz, 0)} m/s</span></div>)}</div>}
+      {station.events.length > 0 && <div className="evlist">{station.events.map((e) => <div key={`${e.n}-${e.t_ms}`}><span className="t">{e.t === null ? '' : tPlus(e.t)}</span><span /><span>{eventName(e.code, e.body)} · {fmtDist(e.alt)} · {num(e.vz, 0)} m/s</span></div>)}</div>}
     </>
   )
 }
@@ -91,15 +95,16 @@ function Logbook() {
   return (
     <>
       <h2>{tr('Diário de voos')}</h2>
-      <p className="desc">{tr('Cada voo entra aqui sozinho quando pousa, ou depois de 10 min sem sinal. O arquivo .bvoo guarda tudo o que passou no rádio e pode ser reproduzido.')}</p>
+      <p className="desc">{tr('Cada voo entra aqui sozinho quando pousa ou entra em órbita, ou depois de 10 min sem sinal. O arquivo .bvoo guarda tudo o que passou no rádio e pode ser reproduzido.')}</p>
       {!f.length && <p className="hint">{tr('Nenhum voo ainda.')}</p>}
       {f.map((x) => (
         <div key={x.n} className="card flight">
-          <h3>{tr('Voo {n}', { n: x.n })} · {x.vehicle} · {dateTime(x.at)} <span className={`tag ${x.outcome === 'landed' ? 'go' : 'no'}`}>{x.outcome === 'landed' ? tr('pousou') : tr('sinal perdido')}</span></h3>
+          <h3>{tr('Voo {n}', { n: x.n })} · {x.vehicle} · {dateTime(x.at)} <span className={`tag ${x.outcome === 'lost' ? 'no' : 'go'}`}>{x.outcome === 'landed' ? tr('pousou') : x.outcome === 'orbit' ? tr('em órbita') : x.outcome === 'arrived' ? tr('chegou ao destino') : x.kind === 'launcher' ? tr('perdida') : tr('sinal perdido')}</span></h3>
           <div className="vals four">
-            <Stat k={tr('Apogeu')} v={fmtDist(x.max_alt)} u={x.predicted_apogee ? tr('previsto {a}', { a: fmtDist(x.predicted_apogee) }) : ''} />
-            <Stat k={tr('Velocidade máxima')} v={num(x.max_v, 0)} u="m/s" /><Stat k={tr('Duração')} v={fmtDuration(x.duration_s)} />
-            <Stat k={tr('Pousou a')} v={x.landing_dist !== null ? fmtDist(x.landing_dist) : '—'} />
+            {x.kind !== 'launcher' && <><Stat k={tr('Apogeu')} v={fmtDist(x.max_alt)} u={x.predicted_apogee ? tr('previsto {a}', { a: fmtDist(x.predicted_apogee) }) : ''} />
+                            <Stat k={tr('Velocidade máxima')} v={num(x.max_v, 0)} u="m/s" /></>}
+            <Stat k={tr('Duração')} v={until(x.duration_s * 1000)} />
+            {x.kind === 'launcher' ? <Stat k={tr('Aceleração máxima')} v={num(x.max_g, 1)} u="g" /> : <Stat k={tr('Pousou a')} v={x.landing_dist !== null ? fmtDist(x.landing_dist) : '—'} />}
           </div>
           <textarea className="lines" rows={2} defaultValue={x.notes} placeholder={tr('Anotações do voo')} aria-label={tr('Anotações do voo')} onBlur={(e) => e.target.value !== x.notes && station.send({ cmd: 'flight_note', n: x.n, text: e.target.value })} />
           <div className="brow pad">{x.landing && <code>{x.landing[0].toFixed(6)}, {x.landing[1].toFixed(6)}</code>}{x.log_file && <code title={x.log_file}>{x.log_file.split(/[\\/]/).pop()}</code>}{x.onboard_file && <code title={x.onboard_file}>{tr('de bordo')}: {x.onboard_file.split(/[\\/]/).pop()}</code>}<span className="sp" /><Confirm ask={tr('Apagar mesmo?')} onConfirm={() => station.send({ cmd: 'flight_delete', n: x.n })}>{tr('Apagar do diário')}</Confirm></div>

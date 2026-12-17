@@ -5,6 +5,8 @@ import { addProtocol, Map as MlMap, Marker, setWorkerUrl, type GeoJSONSource } f
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import glyphs0 from '../assets/glyphs/0-255.pbf?url'
+import { fmtDist } from '../lib/format'
+import { dropName } from './Ascent'
 import { footprint, ring, splitDateline } from '../lib/geo'
 import { PROTOCOL_URL, setupTiles } from '../lib/tiles'
 import { station, useChannels } from '../lib/store'
@@ -115,7 +117,7 @@ export function MapView() {
           }
           e.classList.toggle('lost', !t.connected && !t.sat)
           e.classList.toggle('armed', t.armed)
-          e.querySelector('.lbl')!.textContent = kind === 'sat' ? station.orbit?.name ?? '' : t.alt > 5 ? `${Math.round(t.alt)} m` : ''
+          e.querySelector('.lbl')!.textContent = kind === 'sat' ? station.orbit?.name ?? '' : t.alt > 5 ? fmtDist(t.alt) : ''
         }
         const l = t?.landing
         show(land, l)
@@ -145,7 +147,8 @@ export function MapView() {
         const s = station.station
         const on = p && (station.view === 'plan' || station.view === 'fly')
         const full = station.view === 'plan'
-        set('plan', on ? fc([line(p.track.map((q) => [q.lon, q.lat]))]) : EMPTY)
+        const climb = (station.view === 'plan' || station.view === 'fly') && s?.profile.kind === 'spacecraft' ? station.ascent?.climb : undefined
+        set('plan', on ? fc([line(p.track.map((q) => [q.lon, q.lat]))]) : climb ? fc(splitDateline(climb.points.map((q) => [q[4], q[3]])).map((c) => line(c))) : EMPTY)
         const dots = (pts: [number, number][], k: string) => pts.map(([lat, lon]): GeoJSON.Feature => ({ type: 'Feature', properties: { k }, geometry: { type: 'Point', coordinates: [lon, lat] } }))
         set('points', on && full ? fc([...dots(p.points, 'land'), ...dots(p.ballistic?.points ?? [], 'hit')]) : EMPTY)
         const areas: GeoJSON.Feature[] = []
@@ -156,6 +159,8 @@ export function MapView() {
           const b = p.ballistic
           if (b && full) areas.push(poly(ring({ lat: b.center[0], lon: b.center[1] }, b.r95), { k: 'hit', label: tr('sem paraquedas, 95%') }))
         }
+        // Onde o primeiro estágio e a coifa voltam: uns 50 km de erro.
+        for (const [k, lat, lon] of climb?.drops ?? []) areas.push(poly(ring({ lat, lon }, 50_000), { k: 'hit', label: dropName(k) }))
         if (s?.site && s.launch.safe_radius > 0 && station.view !== 'orbit') areas.push(poly(ring(s.site, s.launch.safe_radius), { k: 'safe', label: tr('área de segurança') }))
         set('areas', fc(areas))
       },
@@ -222,7 +227,7 @@ export function MapView() {
 type Draw = { vehicle: () => void; track: () => void; plan: () => void; orbit: () => void; site: () => void }
 /** Redesenha cada camada só quando o dado dela muda. */
 function Redraw({ draw }: { draw: React.RefObject<Draw | null> }) {
-  return <><On ch={['telemetry', 'ui']} f={() => draw.current?.vehicle()} /><On ch={['track', 'ui']} f={() => draw.current?.track()} /><On ch={['plan', 'station', 'ui']} f={() => draw.current?.plan()} /><On ch={['orbit', 'ui']} f={() => draw.current?.orbit()} /><On ch={['station', 'ui']} f={() => draw.current?.site()} /></>
+  return <><On ch={['telemetry', 'ui']} f={() => draw.current?.vehicle()} /><On ch={['track', 'ui']} f={() => draw.current?.track()} /><On ch={['plan', 'station', 'ui', 'ascent']} f={() => draw.current?.plan()} /><On ch={['orbit', 'ui']} f={() => draw.current?.orbit()} /><On ch={['station', 'ui']} f={() => draw.current?.site()} /></>
 }
 function On({ ch, f }: { ch: Parameters<typeof useChannels>; f: () => void }) {
   useChannels(...ch)

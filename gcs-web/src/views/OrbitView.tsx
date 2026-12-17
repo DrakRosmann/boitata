@@ -93,7 +93,7 @@ function Tracking({ sel }: { sel: number | null }) {
               <Polar pass={pass} now={s?.look ?? null} />
               <div className="vals">
                 <Stat k={tr('Azimute')} v={opt(s?.look?.az, 1)} u={s?.look ? `° ${cardinal(s.look.az)}` : ''} /><Stat k={tr('Elevação')} v={opt(s?.look?.el, 1)} u="°" />
-                <Stat k={tr('Distância')} v={opt(s?.look?.range_km, 0)} u="km" /><Stat k={tr('Altitude')} v={opt(s?.alt_km, 0)} u="km" />
+                <Stat k={tr('Distância')} v={opt(s?.look?.range_km, 0)} u="km" /><Stat k={s && s.body !== 'earth' ? tr('Altura: {b}', { b: BODY_NAME[s.body] }) : tr('Altitude')} v={opt(s?.height, 0)} u="km" />
                 <Stat k="Doppler" v={s?.doppler != null ? `${s.doppler > 0 ? '+' : ''}${num(s.doppler / 1000, 2)}` : '—'} u="kHz" />
                 <Stat k={tr('Sintonizar em')} v={s?.doppler != null && s.freq_mhz ? num(s.freq_mhz + s.doppler / 1e6, 4) : '—'} u="MHz" />
               </div>

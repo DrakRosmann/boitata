@@ -299,7 +299,8 @@ export class SpaceView {
       if (p.length() * U < REACH[focus]) this.say('p:end', 'tip bad', p, traj.end.kind === 'entry' ? tr('✕ entra na atmosfera a {v} km/s', { v: num(traj.end.v, 1) }) : tr('✕ bate a {v} km/s', { v: num(traj.end.v, 1) }))
     }
     this.ringsAt = NaN
-    if (this.fitted !== mission.fit) {
+    // Sem trajetória ainda, o enquadramento espera por ela.
+    if (traj && this.fitted !== mission.fit) {
       this.fitted = mission.fit
       this.frame()
     }

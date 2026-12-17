@@ -41,6 +41,8 @@ class Mission {
   private saving = 0
   private raf = 0
   private sent = 0
+  private based = 0
+  private body: A.BodyId | null = null
 
   get ready() { return this.t0 > 0 }
   get now() { return station.telem?.t ?? Date.now() }
@@ -76,20 +78,29 @@ class Mission {
         this.nodes = []
         this.t0 = 0
         this.traj = null
+        // A queima acabou: enquadra a órbita nova.
+        if (this.time === null) { this.near = false; this.fit++ }
         station.emit('mission')
       }
+    }
+    // Ao vivo, a vista acompanha a nave de um astro para o outro.
+    if (s?.r && s.body !== this.body) {
+      if (this.body && this.focus === this.body && this.time === null) { this.focus = s.body; this.near = false; this.fit++ }
+      this.body = s.body
     }
     if (!s || this.nodes.length || this.busy) return
     // Sem manobras, o ponto de partida é onde a nave está. Se ela mudou de órbita, atualiza já.
     const now = this.now
     const drift = this.t0 && Math.abs(now - this.t0) < REBASE_MS * 1.5 ? A.norm(A.sub(A.kepler({ r: this.r, v: this.v }, (now - this.t0) / 1000, A.BODY.earth.mu).r, s.r)) : Infinity
-    if (Math.abs(now - this.t0) > REBASE_MS || drift > 100) this.rebase()
+    // Com o tempo acelerado ou o motor aceso, no máximo uma conta por segundo.
+    if (Date.now() - this.based > 1000 && (Math.abs(now - this.t0) > REBASE_MS || drift > (station.sim?.mission?.burning ? 1 : 100))) this.rebase()
   }
 
   /** Recomeça o plano de onde a nave está agora; as queimas que já passaram saem. */
   rebase() {
     const s = station.telem?.sat
     if (!s?.r) return
+    this.based = Date.now()
     this.t0 = this.now; this.r = s.r; this.v = s.v
     this.nodes = this.nodes.filter((n) => n.t > this.t0)
     this.changed(this.nodes.length > 0)

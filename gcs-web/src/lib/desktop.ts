@@ -2,17 +2,17 @@
 // iniciada à mão e a interface só conecta no WebSocket.
 
 import { t } from './i18n'
-import { presetName } from './labels'
+import { presetName, SCENARIO } from './labels'
 
 /** O simulador voa o perfil que está em Planejar. */
 export const MINE = 'meu'
 
 export const isDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
-export const FAILS = ['ignition', 'drogue', 'main', 'baro', 'gps', 'continuity', 'radio', 'reset'] as const
+export const FAILS = ['ignition', 'drogue', 'main', 'baro', 'gps', 'continuity', 'radio', 'reset', 'engine', 'second_stage', 'burn'] as const
 
 export type LinkConfig =
-  | { kind: 'simulator'; preset: string; time_scale?: number; fail?: string[] }
+  | { kind: 'simulator'; preset: string; scenario?: string; time_scale?: number; fail?: string[] }
   | { kind: 'serial'; port: string; baud: number }
   | { kind: 'udp'; listen: string }
   | { kind: 'tcp'; address: string }
@@ -38,7 +38,7 @@ export const desktop = {
 export function describeLink(c: LinkConfig | null): string {
   if (!c) return t('desconectado')
   switch (c.kind) {
-    case 'simulator': return `${t('Simulador')} · ${c.preset === MINE ? t('Meu veículo') : presetName(c.preset)}${c.time_scale && c.time_scale > 1 ? ` · ${c.time_scale}×` : ''}`
+    case 'simulator': return `${t('Simulador')} · ${c.scenario ? t(SCENARIO[c.scenario]?.[0] ?? c.scenario) : c.preset === MINE ? t('Meu veículo') : presetName(c.preset)}${c.time_scale && c.time_scale > 1 ? ` · ${c.time_scale}×` : ''}`
     case 'serial': return `${t('Rádio')} ${c.port} · ${c.baud}`
     case 'udp': return `UDP ${c.listen}`
     case 'tcp': return `TCP ${c.address}`

@@ -3,11 +3,12 @@
 
 import { useSyncExternalStore } from 'react'
 import { describeLink, desktop, isDesktop, MINE, saveLink, savedLink, type LinkConfig, type LinkStatus } from './desktop'
+import { fmtDist, tPlus } from './format'
 import type { Sample } from './export'
 import { getLang, setLang, t as tr, type Lang } from './i18n'
 import { bridgeError, cmdName, eventLevel, eventName, holdReason, reasonName, resultName } from './labels'
 import { setupTiles } from './tiles'
-import type { Flight, FlightEvent, Hello, LatLon, LaunchMsg, OnboardMsg, OrbitMsg, ParamDef, Patch, Plan, ReplayState, ServerMessage, StationMsg, Telemetry, TrackPoint } from '../types'
+import type { AscentMsg, Flight, FlightEvent, Hello, LatLon, LaunchMsg, OnboardMsg, OrbitMsg, ParamDef, Patch, Plan, ReplayState, ServerMessage, SimMsg, StationMsg, Telemetry, TrackPoint } from '../types'
 
 export type View = 'launch' | 'fly' | 'plan' | 'orbit' | 'setup' | 'analyze'
 export type Level = 'info' | 'ok' | 'warn' | 'error'
@@ -54,7 +55,7 @@ function loadSettings(): Settings {
   return s
 }
 
-export type Channel = 'conn' | 'telemetry' | 'ui' | 'log' | 'station' | 'launch' | 'events' | 'track' | 'plan' | 'orbit' | 'flights' | 'params' | 'replay' | 'link' | 'onboard' | 'mission' | 'clock'
+export type Channel = 'conn' | 'telemetry' | 'ui' | 'log' | 'station' | 'launch' | 'events' | 'track' | 'plan' | 'orbit' | 'flights' | 'params' | 'replay' | 'link' | 'onboard' | 'mission' | 'clock' | 'sim' | 'ascent'
 const versions: Partial<Record<Channel, number>> = {}
 const listeners = new Map<Channel, Set<() => void>>()
 
@@ -102,6 +103,9 @@ class Station {
   planning = false
   orbit: OrbitMsg | null = null
   flights: Flight[] = []
+  /** O simulador do outro lado, quando é um. */
+  sim: SimMsg | null = null
+  ascent: AscentMsg | null = null
   /** Gravações na memória do veículo. */
   onboard: OnboardMsg | null = null
   params: Record<string, number> = {}
@@ -228,7 +232,8 @@ class Station {
       this.conn = 'closed'
       this.telem = null
       this.replay = null
-      this.emit('conn', 'telemetry', 'replay')
+      this.sim = null
+      this.emit('conn', 'telemetry', 'replay', 'sim')
       this.retry = window.setTimeout(() => this.connect(), 2000)
     }
     ws.onmessage = (ev) => {
@@ -254,7 +259,7 @@ class Station {
     switch (m.type) {
       case 'hello':
         this.hello = m
-        this.seed = this.link?.config?.kind === 'simulator' ? this.link.config.preset : null
+        this.seed = this.link?.config?.kind === 'simulator' && !this.link.config.scenario ? this.link.config.preset : null
         this.emit('conn')
         break
       case 'telemetry':
@@ -285,9 +290,11 @@ class Station {
         break
       case 'event': {
         this.events = [...this.events, m.event]
-        const name = eventName(m.event.code)
-        this.addLog(eventLevel(m.event.code) === 'warn' ? 'warn' : 'ok', m.event.t === null ? name : `${name} · T+${m.event.t.toFixed(1)} s · ${Math.round(m.event.alt)} m`)
+        const name = eventName(m.event.code, m.event.body)
+        this.addLog(eventLevel(m.event.code) === 'warn' ? 'warn' : 'ok', m.event.t === null ? name : `${name} · ${tPlus(m.event.t)} · ${fmtDist(m.event.alt)}`)
         this.say(name)
+        // Solta em órbita, o que interessa é o espaço.
+        if (m.event.code === 'Separation' && this.view === 'fly') this.setView('orbit')
         // Na decolagem o que interessa é o mapa.
         if (m.event.code === 'Liftoff' && this.view === 'launch') this.setView('fly')
         this.emit('events')
@@ -323,6 +330,25 @@ class Station {
       case 'orbit':
         this.orbit = m
         this.emit('orbit')
+        break
+      case 'sim': {
+        const was = this.sim
+        this.sim = m.sim
+        if (was && m.sim && was.run !== m.sim.run) {
+          this.addLog('ok', tr('Simulador recomeçado'), true)
+          this.setView(m.sim.mission && m.sim.mission.status !== 'pad' ? 'orbit' : 'launch')
+        }
+        if (was?.mission && m.sim?.mission && was.mission.status !== m.sim.mission.status) {
+          if (m.sim.mission.status === 'done') this.addLog('ok', tr('Missão cumprida'), true)
+          if (m.sim.mission.status === 'failed') this.addLog('error', tr('Missão perdida'))
+        }
+        if (was?.mission?.autopilot && m.sim?.mission && !m.sim.mission.autopilot) this.addLog('warn', tr('O piloto automático saiu: agora as queimas são as suas'))
+        if (was || m.sim) this.emit('sim')
+        break
+      }
+      case 'ascent':
+        this.ascent = m
+        this.emit('ascent')
         break
       case 'onboard':
         this.onboard = m

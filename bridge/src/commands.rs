@@ -119,14 +119,14 @@ pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
             }
             let key = patch.key.is_some();
             let nodes = |p: &boitata_bridge::profile::Profile| p.space.plan.as_ref().map_or(vec![], |p| p.nodes.clone());
-            let (was, plan) = {
+            let (was, plan, same) = {
                 let mut st = s.station.lock().unwrap();
-                let was = nodes(&st.profile);
+                let (was, name) = (nodes(&st.profile), st.profile.name.clone());
                 st.apply(*patch)?;
-                (was, nodes(&st.profile))
+                (was, nodes(&st.profile), st.profile.name == name)
             };
             // No treino, mexer nas queimas é assumir o comando da nave.
-            if was != plan && s.sim.lock().unwrap().as_ref().is_some_and(|x| x.state.mission.is_some()) {
+            if same && was != plan && s.sim.lock().unwrap().as_ref().is_some_and(|x| x.state.mission.is_some()) {
                 s.link.sim_command(&SimCommand::Plan(plan))?;
             }
             if key {

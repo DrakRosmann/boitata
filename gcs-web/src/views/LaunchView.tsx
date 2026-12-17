@@ -1,7 +1,7 @@
 // Lançar: contagem, critérios, lista de verificação, votação, caixa de ignição e vento.
 
 import { Confirm, Stat } from '../components/Fields'
-import { cardinal, fmtCount, fmtDist, opt } from '../lib/format'
+import { cardinal, dateTime, fmtCount, fmtDist, fmtDuration, opt, until } from '../lib/format'
 import { num, t as tr } from '../lib/i18n'
 import { criterionName, holdReason, stateName } from '../lib/labels'
 import { station, useChannels } from '../lib/store'
@@ -11,13 +11,14 @@ const PHASE = (l: LaunchMsg): string =>
   ({ idle: tr('Contagem parada'), counting: tr('Contando'), hold: tr('Em espera: {r}', { r: holdReason(l.reason) }), ignition: tr('Ignição'), flight: tr('Em voo'), misfire: tr('Falha de ignição') })[l.phase]
 
 export function LaunchView() {
-  useChannels('launch', 'station', 'telemetry', 'conn', 'plan')
+  useChannels('launch', 'station', 'telemetry', 'conn', 'plan', 'ascent', 'sim')
   const l = station.launch
   const s = station.station
   const t = station.telem
   if (!l || !s) return <div className="full"><p className="hint">{tr('Aguardando a ponte…')}</p></div>
-  if (s.profile.kind === 'spacecraft' || t?.kind === 'spacecraft') {
-    return <div className="full"><div className="card"><h3>{tr('Nave em órbita')}</h3><p className="desc">{tr('Uma nave já em órbita não tem contagem. As passagens e os comandos dela ficam em Órbita.')}</p><div className="brow"><button className="btn on" onClick={() => station.setView('orbit')}>{tr('Abrir Órbita')}</button></div></div></div>
+  const launcher = s.profile.kind === 'spacecraft' && !!s.profile.space.launcher
+  if ((s.profile.kind === 'spacecraft' && !launcher) || t?.kind === 'spacecraft') {
+    return <div className="full"><div className="card"><h3>{tr('Nave em órbita')}</h3><p className="desc">{tr('Uma nave já em órbita não tem contagem. Para lançá-la, escolha um lançador em Planejar. As passagens e os comandos dela ficam em Órbita.')}</p><div className="brow"><button className="btn on" onClick={() => station.setView('orbit')}>{tr('Abrir Órbita')}</button></div></div></div>
   }
   const cfg = s.launch
   const count = l.phase === 'idle' ? cfg.count_s : l.left
@@ -31,7 +32,7 @@ export function LaunchView() {
         <span className="ph">{PHASE(l)}</span>
         <b>{fmtCount(count)}</b>
         {l.phase === 'misfire' && <p className="crit">{l.safe_in > 0 ? tr('Ninguém se aproxima da rampa por mais {s} s.', { s: Math.ceil(l.safe_in) }) : tr('O tempo de segurança acabou. Aproxime-se pelo lado, com a chave da caixa na mão.')}</p>}
-        {l.phase === 'flight' && t?.t_flight != null && <p>{tr('{s} s de voo, {a} de altura', { s: num(t.t_flight, 0), a: fmtDist(t.alt) })}</p>}
+        {l.phase === 'flight' && t?.t_flight != null && <p>{tr('{s} de voo, {a} de altura', { s: fmtDuration(t.t_flight), a: fmtDist(t.alt) })}</p>}
         <div className="brow center">
           {(l.phase === 'idle' || l.phase === 'misfire') && <button className="btn on big" disabled={!station.canCommand || l.safe_in > 0} onClick={() => station.send({ cmd: 'count_start' })}>{tr('Iniciar contagem')}</button>}
           {l.phase === 'counting' && <button className="btn big hold" onClick={() => station.send({ cmd: 'count_hold' })}>{tr('SEGURAR')}</button>}
@@ -78,8 +79,8 @@ export function LaunchView() {
             <div className="vals">
               <Stat k={tr('Bateria')} v={opt(t?.batt, 1)} u="V" cls={t?.low_batt ? 'crit' : ''} />
               <Stat k={tr('Inclinação')} v={opt(t?.tilt, 1)} u="°" />
-              <Stat k={tr('Piloto')} v={t?.deploy.drogue_ready ? tr('pronto') : '—'} />
-              <Stat k={tr('Principal')} v={t?.deploy.main_ready ? tr('pronto') : '—'} />
+              {!launcher && <><Stat k={tr('Piloto')} v={t?.deploy.drogue_ready ? tr('pronto') : '—'} />
+                <Stat k={tr('Principal')} v={t?.deploy.main_ready ? tr('pronto') : '—'} /></>}
             </div>
             {t?.default_key && <p className="warnbox">{tr('O veículo usa a chave de comando de fábrica: qualquer pessoa com um rádio igual pode comandá-lo. Troque a chave antes de voar.')}</p>}
             <div className="brow pad">
@@ -89,7 +90,8 @@ export function LaunchView() {
             </div>
           </section>
           {!balloon && cfg.ignition === 'pad_box' && <PadBox />}
-          <Weather />
+          {launcher && <Window />}
+          <Weather launcher={launcher} />
         </div>
       </div>
     </div>
@@ -118,7 +120,26 @@ function PadBox() {
   )
 }
 
-function Weather() {
+/** Quando o plano da órbita serve à missão. */
+function Window() {
+  const a = station.ascent, c = a?.climb
+  const now = station.telem?.t ?? Date.now()
+  const pad = station.sim?.mission?.status === 'pad'
+  return (
+    <section className="card">
+      <h3>{tr('Hora de lançar')} {c && <span className={`tag ${c.ok ? 'go' : 'no'}`}>{c.ok ? tr('chega à órbita') : tr('não chega')}</span>}</h3>
+      {a?.window && c ? <>
+        <div className="vals">
+          <Stat k={tr('Melhor hora')} v={dateTime(a.window)} /><Stat k={tr('Falta')} v={a.window > now ? until(a.window - now) : '—'} />
+          <Stat k={tr('Órbita')} v={`${num(c.pe, 0)} × ${num(c.ap, 0)}`} u="km" /><Stat k={tr('Folga no segundo estágio')} v={num(c.left_dv, 0)} u="m/s" />
+        </div>
+        {pad && <p className="hint">{tr('No simulador, o relógio vai para essa hora quando o motor acende: pode contar sem pressa.')}</p>}
+      </> : <p className="hint">{tr('Calculando…')}</p>}
+    </section>
+  )
+}
+
+function Weather({ launcher }: { launcher: boolean }) {
   const p = station.telem?.pad
   const s = station.station!
   const measured = p?.connected && p.wind !== null
@@ -127,14 +148,14 @@ function Weather() {
   const pl = station.plan
   return (
     <section className="card">
-      <h3>{tr('Vento e pouso')} <span className="tag">{measured ? tr('medido na rampa') : g ? tr('informado') : tr('sem dados')}</span></h3>
+      <h3>{launcher ? tr('Vento') : tr('Vento e pouso')} <span className="tag">{measured ? tr('medido na rampa') : g ? tr('informado') : tr('sem dados')}</span></h3>
       <div className="vals">
         <Stat k={tr('Vento')} v={opt(wind, 1)} u={wind === undefined ? '' : `m/s ${tr('de')} ${cardinal(from ?? 0)}`} />
         <Stat k={tr('Rajada')} v={opt(measured ? p.gust : null, 1)} u="m/s" />
         <Stat k={tr('Temperatura')} v={opt(measured ? p.temp : null, 1)} u="°C" />
         <Stat k={tr('Umidade')} v={measured ? p.humidity : '—'} u="%" />
-        <Stat k={tr('Apogeu previsto')} v={pl ? fmtDist(pl.apogee) : '—'} />
-        <Stat k={tr('95% dos pousos até')} v={pl ? fmtDist(pl.landing_dist + pl.r95) : '—'} />
+        {!launcher && <><Stat k={tr('Apogeu previsto')} v={pl ? fmtDist(pl.apogee) : '—'} />
+          <Stat k={tr('95% dos pousos até')} v={pl ? fmtDist(pl.landing_dist + pl.r95) : '—'} /></>}
       </div>
     </section>
   )

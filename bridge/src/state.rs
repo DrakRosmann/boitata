@@ -269,6 +269,11 @@ impl Vehicle {
             Some(EventCode::Landed) => self.landed_ms = Some(e.t_ms),
             _ => {}
         }
+        // Longe da Terra, a altura é sobre o astro que manda ali, e não a do GPS.
+        let far = self.body.filter(|b| *b != Body::Earth).zip(self.trajectory).map(|(b, j)| {
+            let s = astro::State { r: [j.x, j.y, j.z], v: [j.vx, j.vy, j.vz] };
+            (b.name(), (astro::norm(astro::relative(&s, b, j.epoch_ms as f64).r) - b.radius()) * 1000.0)
+        });
         let v = EventView {
             n: e.n,
             t_ms: e.t_ms,
@@ -277,10 +282,10 @@ impl Vehicle {
                 (Some(t0), Some(j)) if code != Some(EventCode::Liftoff) && self.in_space() => Some((j.epoch_ms as f64 - t0) / 1000.0),
                 _ => self.liftoff_ms.map(|t0| (e.t_ms as f64 - t0 as f64) / 1000.0),
             },
-            body: None,
+            body: far.map(|f| f.0),
             code: code.map_or_else(|| format!("{}", e.code), |c| c.name().into()),
             arg: e.arg,
-            alt: e.alt,
+            alt: far.map_or(e.alt, |f| f.1 as f32),
             vz: e.vz,
             at: now,
         };
@@ -310,7 +315,8 @@ impl Vehicle {
                 news.push(self.derived("Influence", b, ms, &rel));
             }
         }
-        let bound = e.e < 1.0 && e.ap < b.soi() && e.pe > b.air();
+        // Em volta do Sol toda nave a caminho está: não é chegada.
+        let bound = b != Body::Sun && e.e < 1.0 && e.ap < b.soi() && e.pe > b.air();
         if !self.told.0 && bound && j.thrust_n == 0.0 {
             self.told.0 = true;
             // Quem já nasceu em órbita da Terra não acabou de chegar nela.

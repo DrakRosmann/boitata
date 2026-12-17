@@ -1,12 +1,14 @@
 // Nave: missão, órbita de partida, massa e motores.
 
 import { budget } from '../lib/astro'
-import { num, t as tr } from '../lib/i18n'
+import { num, t as tr, tk } from '../lib/i18n'
 import { MISSION } from '../lib/labels'
 import { station } from '../lib/store'
 import type { Mission, Space, SpaceStage } from '../types'
 import { NumField } from './Fields'
 import { Icon } from './Icons'
+
+const LAUNCHER = [tk('Leve, 600 kg em órbita baixa'), tk('Médio, 7 t em órbita baixa'), tk('Pesado, 20 t em órbita baixa')]
 
 export function CraftFields({ sp, onChange }: { sp: Space; onChange: (s: Space) => void }) {
   const engines = station.hello?.engines ?? []
@@ -17,11 +19,18 @@ export function CraftFields({ sp, onChange }: { sp: Space; onChange: (s: Space) 
   }
   const stage = (i: number, p: Partial<SpaceStage>) => set({ stages: sp.stages.map((s, j) => (j === i ? { ...s, ...p } : s)) })
   const b = budget(sp.payload_kg, sp.stages, [])
+  const launchers = station.hello?.launchers ?? []
   const real = !!sp.tle1 || station.orbit?.onboard
   return (
     <>
       <label className="nf"><span>{tr('Destino')}</span>
         <select value={sp.mission} onChange={(e) => set({ mission: e.target.value as Mission })}>{Object.entries(MISSION).map(([k, v]) => <option key={k} value={k}>{tr(v)}</option>)}</select></label>
+      <label className="nf"><span>{tr('Lançador')}</span>
+        <select value={sp.launcher?.name ?? ''} onChange={(e) => set({ launcher: launchers.find((l) => l.name === e.target.value) ?? null, ...(e.target.value && !sp.parking.perigee_km ? { parking: { ...sp.parking, perigee_km: 300, apogee_km: Math.max(300, sp.parking.apogee_km) } } : {}) })}>
+          <option value="">{tr('Nenhum: a nave já está em órbita')}</option>
+          {sp.launcher && !launchers.some((l) => l.name === sp.launcher!.name) && <option value={sp.launcher.name}>{sp.launcher.name}</option>}
+          {launchers.map((l, i) => <option key={l.name} value={l.name}>{LAUNCHER[i] ? tr(LAUNCHER[i]) : l.name}</option>)}
+        </select></label>
       <div className="sub">{tr('Órbita de partida')}</div>
       <div className="grid3">
         <NumField label={tr('Perigeu')} hint={tr('0 = sem órbita planejada')} unit="km" min={0} max={400000} value={sp.parking.perigee_km} onCommit={(perigee_km) => park({ perigee_km: perigee_km && Math.max(120, perigee_km) })} />

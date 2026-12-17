@@ -5,8 +5,9 @@ import { num, t as tr } from '../lib/i18n'
 import { stateName } from '../lib/labels'
 import { station, useChannels, type View } from '../lib/store'
 import { Icon } from './Icons'
+import { SimPanel, SimPill } from './SimPanel'
 
-type Menu = null | 'veh' | 'arm' | 'msgs'
+type Menu = null | 'veh' | 'arm' | 'msgs' | 'sim'
 
 const TABS: { v: View; label: string; icon: () => React.JSX.Element }[] = [
   { v: 'launch', label: tr('Lançar'), icon: Icon.rocket },
@@ -38,8 +39,8 @@ export function TopBar() {
   const l = station.launch
   const live = station.live
   const bars = !live ? 0 : t!.loss < 2 ? 5 : t!.loss < 8 ? 4 : t!.loss < 20 ? 3 : t!.loss < 45 ? 2 : 1
-  const armable = t?.kind === 'rocket' || t?.kind === 'probe'
-  const inFlight = !!t?.state && ['Boost', 'Coast', 'Ballistic', 'Drogue', 'Main', 'Ascent', 'Descent'].includes(t.state)
+  const armable = t?.kind === 'rocket' || t?.kind === 'probe' || t?.kind === 'launcher'
+  const inFlight = !!t?.state && ['Boost', 'Coast', 'Ballistic', 'Drogue', 'Main', 'Ascent', 'Descent'].includes(t.state) || (t?.kind === 'launcher' && t.t_flight !== null)
   return (
     <header className="top" ref={ref}>
       <div className="grp">
@@ -52,6 +53,7 @@ export function TopBar() {
       </div>
       <div className="sp" />
       <div className="grp">
+        <SimPill open={menu === 'sim'} onClick={() => toggle('sim')} />
         {l && l.phase !== 'idle' && l.phase !== 'flight' && station.view !== 'launch' && (
           <button className={`pill count ${l.phase}`} onClick={() => station.setView('launch')}>{fmtCount(l.left)}</button>
         )}
@@ -69,10 +71,11 @@ export function TopBar() {
         </div>
         <div className={`stat ${t?.low_batt ? 'crit' : ''}`} title={tr('Bateria de bordo')} style={{ paddingRight: 14 }}><span style={{ fontSize: 14 }}>{t?.known && !t.tracker ? `${opt(t.batt, 1)} V` : '—'}</span></div>
       </div>
+      {menu === 'sim' && <SimPanel close={close} />}
       {menu === 'veh' && <VehicleMenu close={close} />}
       {menu === 'arm' && t && (
         <div className="menu confirm" style={{ top: 48, right: 180 }}>
-          <p>{t.armed ? tr('Desarmar o veículo? Ele deixa de detectar a decolagem e de abrir os paraquedas.') : tr('Armar o veículo? A partir daí ele detecta a decolagem e aciona a recuperação sozinho.')}</p>
+          <p>{t.armed ? (t.kind === 'launcher' ? tr('Desarmar o veículo? Ele deixa de detectar a decolagem.') : tr('Desarmar o veículo? Ele deixa de detectar a decolagem e de abrir os paraquedas.')) : t.kind === 'launcher' ? tr('Armar o veículo? A partir daí ele detecta a decolagem e acompanha a subida.') : tr('Armar o veículo? A partir daí ele detecta a decolagem e aciona a recuperação sozinho.')}</p>
           <div className="brow"><button className="btn danger" onClick={() => { station.uplink(t.armed ? 'Disarm' : 'Arm'); close() }}>{t.armed ? tr('Desarmar') : tr('Armar')}</button><button className="btn" onClick={close}>{tr('Cancelar')}</button></div>
         </div>
       )}

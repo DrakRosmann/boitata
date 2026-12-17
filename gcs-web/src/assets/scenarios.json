@@ -1,0 +1,23 @@
+[
+  {"id": "primeiro", "group": "foguete", "preset": "iniciante", "place": "Campo aberto, GO"},
+  {"id": "competicao", "group": "foguete", "preset": "universitario", "place": "Campo aberto, GO"},
+  {"id": "vento", "group": "foguete", "preset": "alta_potencia", "place": "Campo aberto, GO"},
+  {"id": "dois_estagios", "group": "foguete", "preset": "dois_estagios", "place": "Campo aberto, GO"},
+  {"id": "sondagem", "group": "foguete", "preset": "sondagem", "place": "Barreira do Inferno, RN"},
+  {"id": "sem_piloto", "group": "falha", "preset": "alta_potencia", "place": "Campo aberto, GO"},
+  {"id": "sem_radio", "group": "falha", "preset": "alta_potencia", "place": "Campo aberto, GO"},
+  {"id": "reinicio", "group": "falha", "preset": "universitario", "place": "Campo aberto, GO"},
+  {"id": "nao_acende", "group": "falha", "preset": "alta_potencia", "place": "Campo aberto, GO"},
+  {"id": "surpresa", "group": "falha", "preset": "universitario", "place": "Campo aberto, GO"},
+  {"id": "balao", "group": "balao", "preset": "balao", "place": "Campo aberto, GO"},
+  {"id": "balao_jato", "group": "balao", "preset": "balao", "place": "Campo aberto, RS"},
+  {"id": "cubesat", "group": "espaco", "preset": "nave", "place": "Alcântara, MA"},
+  {"id": "observacao", "group": "espaco", "preset": "observacao", "place": "Alcântara, MA"},
+  {"id": "motor_a_menos", "group": "espaco", "preset": "observacao", "place": "Alcântara, MA"},
+  {"id": "geo", "group": "espaco", "preset": "geo", "place": "Alcântara, MA"},
+  {"id": "lua_passagem", "group": "espaco", "preset": "lua_passagem", "place": "Cabo Canaveral, EUA"},
+  {"id": "lua", "group": "espaco", "preset": "lua", "place": "Alcântara, MA"},
+  {"id": "lua_falha", "group": "espaco", "preset": "lua", "place": "Cabo Canaveral, EUA"},
+  {"id": "marte", "group": "espaco", "preset": "marte", "place": "Cabo Canaveral, EUA"},
+  {"id": "venus", "group": "espaco", "preset": "venus", "place": "Cabo Canaveral, EUA"}
+]

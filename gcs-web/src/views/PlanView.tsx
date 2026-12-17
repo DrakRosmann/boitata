@@ -2,6 +2,7 @@
 
 import { useRef, useState } from 'react'
 import { Chart } from '../components/Chart'
+import { AscentPanel } from '../components/Ascent'
 import { CraftFields } from '../components/CraftFields'
 import { NumField, Stat, TextField } from '../components/Fields'
 import { Icon } from '../components/Icons'
@@ -60,7 +61,7 @@ export function PlanView() {
             </label>
             <TextField label={tr('Nome')} value={p.name} onCommit={(name) => set({ name })} />
             <label className="nf"><span>{tr('Tipo')}</span>
-              <select value={p.kind} onChange={(e) => set({ kind: e.target.value as Profile['kind'] })}><option value="rocket">{tr('Foguete')}</option><option value="probe">{tr('Sonda em balão')}</option><option value="spacecraft">{tr('Nave em órbita')}</option></select>
+              <select value={p.kind} onChange={(e) => set({ kind: e.target.value as Profile['kind'] })}><option value="rocket">{tr('Foguete')}</option><option value="probe">{tr('Sonda em balão')}</option><option value="spacecraft">{tr('Nave espacial')}</option></select>
             </label>
             {p.kind === 'spacecraft' && <CraftFields sp={p.space} onChange={(space) => set({ space })} />}
             {p.kind === 'probe' && (
@@ -98,7 +99,7 @@ export function PlanView() {
           {p.kind === 'rocket' && <Section title={tr('Motores')}><Motors /></Section>}
         </div>
       </aside>
-      {p.kind !== 'spacecraft' && <Result />}
+      {p.kind !== 'spacecraft' ? <Result /> : p.space.launcher && <AscentPanel />}
     </>
   )
 }

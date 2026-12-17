@@ -81,5 +81,9 @@ mod tests {
             assert!(p.check().is_ok() && (s.group == "espaco") == p.space.launcher.is_some(), "{}", s.id);
             assert_eq!(all.iter().filter(|x| x.id == s.id).count(), 1);
         }
+        // A tela Conectar mostra a lista antes de haver ponte, de um arquivo dela.
+        let web: serde_json::Value = serde_json::from_str(include_str!("../../gcs-web/src/assets/scenarios.json")).unwrap();
+        let want: Vec<_> = all.iter().map(|s| serde_json::json!({"id": s.id, "group": s.group, "preset": s.preset, "place": s.place})).collect();
+        assert_eq!(web, serde_json::json!(want));
     }
 }

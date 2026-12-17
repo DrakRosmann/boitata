@@ -64,7 +64,8 @@ rápida demais.
 É um modelo de ponto: não calcula centro de pressão, margem estática nem esforços na estrutura.
 
 A órbita usa SGP4, com elementos do CelesTrak, colados à mão ou calculados pelo GPS de bordo. Sem nenhum deles,
-vale a órbita de partida escrita no perfil.
+vale a órbita de partida escrita no perfil. Quem manda a trajetória (posição e velocidade) é acompanhado por ela, com a
+mesma conta numérica das manobras, o que vale também longe da Terra.
 
 ## Manobras
 
@@ -81,11 +82,32 @@ Terra e do achatamento dela, da Lua, do Sol, de Marte e de Vênus. Assim não h�
 * **Pontaria:** a solução de duas massas erra por milhares de km. A queima é corrigida mirando ao lado do destino, sem a
   gravidade dele, onde a conta é quase linear; o desvio que falta vem da trajetória completa.
 
-O plano (ponto de partida e queimas) é guardado no perfil, na ponte, que confere os limites. Ele não é enviado à nave.
+O plano (ponto de partida e queimas) é guardado no perfil, na ponte, que confere os limites. Ele não é enviado a nave nenhuma de verdade; o simulador o recebe e voa.
 
 A vista 3D (`space-view.ts`) desenha a trajetória em relação ao astro em foco e só redesenha quando algo muda. A Terra
 usa as imagens do mapa, reprojetadas; sem rede, o contorno dos continentes. A Lua e os planetas são desenhos: a cor é
 a deles, o relevo não.
+
+## Simulador
+
+`boitata-vehicle` roda o computador de bordo de verdade dentro de um mundo simulado. Um cenário (`scenario.rs`) junta
+lugar, veículo, vento e falhas; a ponte aplica tudo isso só na memória e volta à sua configuração quando o simulador sai.
+
+**Subida.** `ascent.rs` voa o lançador em três dimensões, da rampa à órbita de partida: empuxo que muda com a pressão
+do ar, arrasto, estágios, coifa e o giro da Terra. O primeiro estágio sobe, inclina um pouco e segue o vento; o segundo
+é guiado para chegar ao perigeu na velocidade certa. A inclinação inicial é procurada até sobrar mais propelente. O
+lançador não desliga e religa no caminho, então a nave é solta no perigeu, perto de onde o segundo estágio apaga.
+
+**Hora de lançar.** Cada missão tem a sua: quando o plano da órbita, a partir daquela rampa, passa por onde a Lua vai
+estar, ou aponta para a saída rumo a Marte ou Vênus. O relógio do treino espera dez minutos antes dessa hora e pula para ela
+quando o motor acende.
+
+**Piloto automático.** `mission.rs` faz o que a equipe faria: calcula a próxima queima com o estado de agora, queima com o
+motor de verdade (empuxo finito, estágio que seca e cai), confere a rota e corrige. Por isso uma queima que para no meio é
+refeita, se ainda houver propelente. Ele existe só no simulador. Mexer nas queimas pela interface o desliga.
+
+**Tempo.** Na viagem o relógio corre até dez dias por segundo e freia perto de cada acontecimento. A ponte usa o relógio do
+simulador para tudo o que é hora da missão; a contagem e os prazos de rádio seguem o relógio da parede.
 
 ## Segurança da ponte
 
