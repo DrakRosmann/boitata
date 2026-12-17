@@ -9,7 +9,7 @@ export interface Chute { diameter_m: number; cd: number }
 export interface Stage { dry_kg: number; motor: Motor; diameter_m: number; cd: number; delay_s: number }
 export type Kind = 'rocket' | 'probe' | 'spacecraft'
 
-export type Mission = 'earth' | 'geo' | 'moon' | 'mars' | 'venus'
+export type Mission = 'earth' | 'geo' | 'moon' | 'mars' | 'venus' | 'station'
 export interface Launcher { name: string; stages: { dry_kg: number; prop_kg: number; thrust_n: number; isp_s: number; isp_sl: number; engines?: number }[]; diameter_m: number; cd: number; fairing_kg: number }
 export interface Engine { name: string; thrust_n: number; isp_s: number }
 export interface SpaceStage { dry_kg: number; prop_kg: number; engine: Engine }
@@ -26,6 +26,8 @@ export interface Space {
   plan: SavedPlan | null
   /** Quem põe a nave na órbita de partida; sem ele, ela já está lá. */
   launcher: Launcher | null
+  /** Cápsula que volta: escudo, sustentação e paraquedas. */
+  capsule: { diameter_m: number; cd: number; ld: number; drogue: Chute; main: Chute; mains: number } | null
 }
 
 export interface Profile {
@@ -101,11 +103,21 @@ export interface SpaceNow {
 export interface CraftNow {
   t_ms: number; mode: Pointing | null; q: [number, number, number, number]; goal: [number, number, number, number]; rate: [number, number, number]; jets: number
 }
-export type Pointing = 'Free' | 'Hold' | 'Prograde' | 'Retrograde' | 'Normal' | 'Antinormal' | 'RadialOut' | 'Nadir' | 'Sun' | 'Earth' | 'Burn' | 'Dock' | 'Manual'
+export type Pointing = 'Free' | 'Hold' | 'Prograde' | 'Retrograde' | 'Normal' | 'Antinormal' | 'RadialOut' | 'Nadir' | 'Sun' | 'Earth' | 'Burn' | 'Dock' | 'Manual' | 'Entry' | 'Land'
 /** O porto visto do anel da nave, nos eixos dele: m e m/s (x: quanto falta; à direita; para baixo). */
 export interface DockPort {
   t_ms: number; state: 'Free' | 'Docked' | 'Bounced' | 'Crashed' | null; pos: [number, number, number]; vel: [number, number, number]; q: [number, number, number, number]
 }
+
+/** Cápsula na atmosfera: força em g, calor no escudo (kW/m²), face dele (°C) e principais abertos. */
+export interface EntryNow { t_ms: number; g: number; flux: number; shield: number; mains: number; fitted: number }
+/** Descida com motor. Eixos do lugar (`q`: frente, direita, baixo): quanto falta até o alvo, m, e velocidades, m/s, para a frente, para a direita e para cima. */
+export interface LanderNow {
+  t_ms: number; contact: 'Flying' | 'Down' | 'Crashed' | null; h: number; x: number; y: number; v: [number, number, number]; want: [number, number, number]
+  throttle: number; q: [number, number, number, number]
+}
+/** Pouso previsto da cápsula: lugar, hora (ms Unix), a maior força no caminho e a que distância da área mais perto (km). */
+export interface Splash extends LatLon { t: number; max_g: number; zone: LatLon & { id: string }; miss: number }
 
 export interface Telemetry {
   t: number
@@ -130,6 +142,9 @@ export interface Telemetry {
   space: SpaceNow | null
   craft: CraftNow | null
   dock: DockPort | null
+  entry: EntryNow | null
+  lander: LanderNow | null
+  splash: Splash | null
   sat: SatNow | null
   /** O estado que o lançador ou a nave manda; `speed` é a inercial, km/s. */
   traj: { ms: number; r: [number, number, number]; v: [number, number, number]; thrust: number; prop: number; mass: number; stage: number; speed: number } | null
@@ -191,11 +206,18 @@ export interface Hello { bridge: string; version: string; link: string; replay: 
 
 export interface ScenarioInfo { id: string; group: string; preset: string; place: string }
 /** O que o simulador conta de si (ver bridge/src/simctl.rs). */
+export interface Score { kind: 'dock' | 'splash' | 'moon'; total: number; auto: boolean; items: { id: string; value: number; points: number; max: number }[] }
 export interface SimMsg {
   run: number; scenario: string | null; epoch: number; rate: number; speed: number; paused: boolean; fails: string[]; wind: [number, number]
   mission: {
     status: 'pad' | 'climb' | 'cruise' | 'done' | 'failed'; autopilot: boolean; network: boolean; contact: boolean; burning: boolean
     window: number; from: number; next: number | null; dv: number; rev: number; plan: SavedPlan | null
+    phase: 'climb' | 'cruise' | 'chase' | 'approach' | 'docked' | 'home' | 'entry' | 'landing' | ''
+    /** A estação a alcançar, km e km/s, na hora `epoch`. */
+    station: { r: [number, number, number]; v: [number, number, number] } | null
+    /** O que a câmera do porto mostra, mesmo com o sensor medindo torto. */
+    camera: { on: boolean; pos: [number, number, number] } | null
+    closed: number; reserve: boolean; zone: string | null; brake: [number, number] | null; score: Score | null
   } | null
 }
 /** Subida prevista do lançador; vazia sem lançador. */

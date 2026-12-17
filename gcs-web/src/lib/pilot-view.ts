@@ -4,8 +4,11 @@
 
 import * as THREE from 'three'
 import * as A from './astro'
-import type { Quat } from './attitude'
+import { fromAxes, type Quat } from './attitude'
 import { bodyTexture } from './globe'
+import { Chase, airspeed, type Eye } from './chase'
+import * as M from './models'
+import { ground } from './moon-ground'
 import type { Live } from './pilot'
 import { atmosphere, stars } from './scenery'
 
@@ -106,6 +109,14 @@ export class PilotScene {
   private halo = new THREE.Vector3(1, 0, 0)
   private bodies = new Map<A.BodyId, THREE.Group>()
   private station = buildStation()
+  private chase = new Chase()
+  private ship: M.CapsuleModel | null = null
+  private lander: (M.LanderModel & { site: THREE.Group; shadow: THREE.Mesh; dust: THREE.Mesh }) | null = null
+  private sea: THREE.Mesh | null = null
+  private sky = stars()
+  private last = 0
+  /** A câmera de fora do último quadro, para as marcas da tela. */
+  eye: Eye | null = null
   private size: ResizeObserver
 
   private box: HTMLElement
@@ -118,9 +129,8 @@ export class PilotScene {
     box.append(this.renderer.domElement)
     this.lamp.target.position.set(0, 0, -1)
     this.camera.add(this.lamp, this.lamp.target)
-    const sky = stars()
-    sky.scale.setScalar(2e4)
-    this.scene.add(this.camera, this.sun, this.sun.target, this.glow, this.station, sky)
+    this.sky.scale.setScalar(2e4)
+    this.scene.add(this.camera, this.sun, this.sun.target, this.glow, this.station, this.sky)
     this.size = new ResizeObserver(() => {
       const w = Math.max(1, box.clientWidth), h = Math.max(1, box.clientHeight)
       this.renderer.setSize(w, h)
@@ -155,12 +165,19 @@ export class PilotScene {
   }
 
   render(l: Live) {
-    this.camera.quaternion.copy(quat(l.q)).multiply(MOUNT)
+    const now = performance.now() / 1000, dt = Math.min(0.2, now - this.last)
+    this.last = now
+    const out = !!(l.entry || l.land)
+    this.eye = out ? this.chase.eye(l, dt) : null
+    this.camera.quaternion.copy(quat(this.eye ? this.eye.q : l.q)).multiply(MOUNT)
+    this.camera.position.set(...(this.eye?.pos ?? [0, 0, 0]))
     const away = (b: A.BodyId) => A.mul(A.sub(A.position(b, l.ms), l.state.r), 1000)
     for (const b of new Set<A.BodyId>(['earth', 'moon', 'sun', l.body])) {
       const g = this.body(b)
       g.position.set(...away(b))
       if (b === 'earth') g.children[0].rotation.y = A.gmst(l.ms)
+      // As malhas de perto passam por cima da esfera, que tem facetas.
+      g.scale.setScalar(A.BODY[b].radius * 1000 * (out && b === l.body ? 0.9994 : 1))
     }
     const s = A.unit(away('sun')), down = A.unit(A.mul(l.rel.r, -1))
     this.halo.set(...A.mul(s, 1e11))
@@ -173,15 +190,79 @@ export class PilotScene {
     // O Sol ilumina o astro sempre; a estação, só fora da sombra.
     this.night(!lit)
     this.station.visible = !!l.dock
+    this.outside(l, now, s, along / A.norm(l.rel.r))
     if (l.dock) {
       const d = l.dock
       this.station.quaternion.copy(quat(d.q))
-      this.station.position.copy(new THREE.Vector3(...d.pos).applyQuaternion(this.station.quaternion)).add(new THREE.Vector3(BEHIND, 0, 0).applyQuaternion(quat(l.q)))
+      this.station.position.copy(new THREE.Vector3(...(l.camera?.pos ?? d.pos)).applyQuaternion(this.station.quaternion)).add(new THREE.Vector3(BEHIND, 0, 0).applyQuaternion(quat(l.q)))
       // De perto, o farol cheio estoura o branco.
       this.lamp.intensity = Math.max(3, Math.min(60, A.norm(d.pos) * 2))
     }
-    this.renderer.render(this.scene, this.camera)
+    // Câmera apagada: sobra o fundo, e quem pilota vai pelos números.
+    if (l.camera && !l.camera.on) this.renderer.clear()
+    else this.renderer.render(this.scene, this.camera)
   }
+
+  /** O que só aparece nas vistas de fora: a própria nave, o chão e o ar. */
+  private outside(l: Live, now: number, sun: A.V3, high: number) {
+    const ship = !!l.entry, moon = !!l.land
+    if (ship && !this.ship) { this.ship = M.capsule(); this.sea = M.sea(); this.scene.add(this.ship.group, this.sea) }
+    if (moon && !this.lander) {
+      const site = M.moonSite(), { shadow, dust } = M.shade()
+      this.lander = { ...M.lander(), site, shadow, dust }
+      site.add(shadow, dust)
+      this.scene.add(this.lander.group, site)
+    }
+    if (this.ship) this.ship.group.visible = ship
+    if (this.sea) this.sea.visible = false
+    if (this.lander) this.lander.group.visible = this.lander.site.visible = moon
+    let sky = 0
+    if (ship) {
+      const e = l.entry!, h = A.norm(l.state.r) - A.BODY.earth.radius + 21.4 * (l.state.r[2] / A.norm(l.state.r)) ** 2
+      this.ship!.group.quaternion.copy(quat(l.q))
+      this.ship!.set({ flux: e.flux, shield: e.shield, drogues: l.chute ? 1 : 0, mains: e.mains, fitted: e.fitted, t: now })
+      // O azul aparece quando o ar engrossa, de dia.
+      const day = Math.max(0.04, Math.min(1, high * 2.2 + 0.25))
+      sky = Math.min(1, Math.exp(-(h - 6) / 11)) * day
+      const sea = this.sea!, up = A.unit(l.state.r), va = airspeed(l.state)
+      const f = A.unit(A.sub(va, A.mul(up, A.dot(va, up)))), q = fromAxes(f, A.cross(A.mul(up, -1), f), A.mul(up, -1))
+      sea.visible = h < 40
+      if (this.heading === null || Math.hypot(...va) > 0.2) this.heading = q
+      sea.quaternion.copy(quat(this.heading))
+      sea.position.set(...A.mul(up, -Math.max(0.4, h * 1000 + 1.4)))
+      ;(sea.material as THREE.MeshStandardMaterial).opacity = Math.min(1, (40 - h) / 18)
+      ;(sea.material as THREE.MeshStandardMaterial).color.set('#12466e').multiplyScalar(0.25 + 0.75 * day)
+      // Dentro do ar a claridade vem de cima.
+      if (sky > 0.02) this.glow.position.set(...up)
+      this.glow.intensity = Math.max(this.glow.intensity, 1.4 * sky)
+    } else this.heading = null
+    this.renderer.setClearColor(new THREE.Color('#04060a').lerp(new THREE.Color('#6fa3d6'), sky))
+    this.sky.visible = sky < 0.25
+    this.scene.fog = sky > 0.1 ? new THREE.Fog(new THREE.Color('#04060a').lerp(new THREE.Color('#86b2da'), sky), 20_000, 60_000 + 260_000 * (1 - sky)) : null
+    if (moon) {
+      const g = l.land!, m = this.lander!, R = A.BODY.moon.radius * 1000, f = quat(g.q)
+      m.group.quaternion.copy(quat(l.q))
+      // Os pés ficam uns 3 m abaixo do meio: no toque, encostam no chão.
+      m.group.position.set(0, 0, 0)
+      m.set(g.throttle / 100, now)
+      const here = ground(-g.x, -g.y), at = M.curved(-g.x, -g.y, here + g.h + 3.2, R)
+      m.site.quaternion.copy(f)
+      m.site.position.set(-at[0], -at[1], -at[2]).applyQuaternion(f)
+      const s = A.unit([...new THREE.Vector3(...sun).applyQuaternion(f.clone().invert())] as A.V3), reach = (g.h + 2) / Math.max(0.15, -s[2])
+      const sx = -g.x - s[0] * reach, sy = -g.y - s[1] * reach
+      m.shadow.visible = g.h < 400 && s[2] < -0.05
+      m.shadow.position.set(...M.curved(sx, sy, ground(sx, sy) + 0.15, R))
+      m.shadow.scale.set(6.5 / Math.max(0.3, -s[2]), 6.5, 1)
+      m.shadow.rotation.z = Math.atan2(s[1], s[0])
+      const near = g.contact === 'Flying' && g.throttle > 0 ? Math.max(0, 1 - g.h / 28) : 0
+      m.dust.visible = near > 0
+      m.dust.position.set(...M.curved(-g.x, -g.y, here + 0.35, R))
+      m.dust.scale.setScalar(16 + 46 * near + 3 * Math.sin(now * 17))
+      ;(m.dust.material as THREE.MeshBasicMaterial).opacity = near * 0.75
+      this.glow.intensity = 0.16
+    }
+  }
+  private heading: Quat | null = null
 
   private dark: boolean | null = null
   private night(on: boolean) {

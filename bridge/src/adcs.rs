@@ -92,6 +92,10 @@ pub struct Around {
     pub earth: V3,
     pub burn: Option<V3>,
     pub port: Option<Quat>,
+    /// Velocidade em relação ao ar, que gira com o astro.
+    pub air: V3,
+    /// Atitude que o pouso com motor pede.
+    pub land: Option<Quat>,
 }
 
 impl Around {
@@ -140,6 +144,10 @@ pub struct Adcs {
     pub jets: u16,
     /// Nave pequena gira com rodas de reação e não gasta propelente nisso.
     pub wheels: bool,
+    /// Inclinação da sustentação na reentrada, rad: positiva puxa para a direita do caminho.
+    pub bank: f64,
+    /// Parte dos propulsores de empurrar que está disponível.
+    pub power: f64,
 }
 
 /// O que um passo fez: velocidade ganha (m/s, inercial) e quanto girou a mão dos propulsores (rad/s).
@@ -151,7 +159,7 @@ pub struct Moved {
 
 impl Adcs {
     pub fn new(q: Quat, w: V3, wheels: bool) -> Adcs {
-        Adcs { q, w, rate: w, mode: Pointing::Free, goal: q, base: q, offset: Quat::ONE, spin: [0.0; 3], ramp: [0.0; 3], seen: None, push: [0.0; 3], jets: 0, wheels }
+        Adcs { q, w, rate: w, mode: Pointing::Free, goal: q, base: q, offset: Quat::ONE, spin: [0.0; 3], ramp: [0.0; 3], seen: None, push: [0.0; 3], jets: 0, wheels, bank: 0.0, power: 1.0 }
     }
     pub fn nose(&self) -> V3 {
         self.q.out([1.0, 0.0, 0.0])
@@ -203,6 +211,9 @@ impl Adcs {
             Pointing::Sun => Quat::look(a.sun, down),
             Pointing::Earth => Quat::look(a.earth, scale(v, -1.0)),
             Pointing::Burn => Quat::look(a.burn.unwrap_or(v), down),
+            // Nariz para trás e escudo na frente. Sem inclinar, a sustentação aponta para cima.
+            Pointing::Entry => Quat::look(scale(a.air, -1.0), down).then(Quat::turn([-self.bank, 0.0, 0.0])),
+            Pointing::Land => a.land.unwrap_or(self.q),
             Pointing::Dock => a.port.unwrap_or_else(|| Quat::look(v, down)),
         };
         q.then(self.offset).unit()
@@ -226,7 +237,7 @@ impl Adcs {
         // O alvo também gira: com a órbita, ou porque mandaram.
         let turning = self.seen.filter(|s| s.0 == self.mode).map_or([0.0; 3], |(_, q)| scale(q.inv().then(self.goal).angles(), 1.0 / dt));
         let frame = match self.mode {
-            Pointing::Free | Pointing::Hold => [0.0; 3],
+            Pointing::Free | Pointing::Hold | Pointing::Land => [0.0; 3],
             _ => a.orbital(),
         };
         self.seen = Some((self.mode, self.goal));
@@ -239,6 +250,12 @@ impl Adcs {
             self.w = if norm(turning) < SPIN { turning } else { [0.0; 3] };
         }
         let quick = dt <= 5.0;
+        // Na reentrada e no pouso ela precisa ser ligeira.
+        let (slew, torque) = match self.mode {
+            Pointing::Entry => (0.26, 0.06),
+            Pointing::Land => (0.17, 0.08),
+            _ => (SLEW, TORQUE),
+        };
         let n = if quick { (dt / H).ceil() as usize } else { 1 };
         let h = dt / n as f64;
         let follow = if norm(turning) < SPIN * 1.1 { turning } else { [0.0; 3] };
@@ -249,12 +266,12 @@ impl Adcs {
                 let e = self.q.inv().then(self.goal.then(Quat::turn(scale(follow, -ahead)))).angles();
                 let angle = norm(e);
                 // Freia a tempo de parar no alvo.
-                let speed = (angle * 0.8).min((2.0 * TORQUE * angle).sqrt() * 0.7).min(SLEW);
+                let speed = (angle * 0.8).min((2.0 * torque * angle).sqrt() * 0.7).min(slew);
                 let want = add(if angle > 1e-9 { scale(e, speed / angle) } else { [0.0; 3] }, follow);
                 for (i, w) in want.into_iter().enumerate() {
-                    let d = (w - self.w[i]).clamp(-TORQUE * h, TORQUE * h);
+                    let d = (w - self.w[i]).clamp(-torque * h, torque * h);
                     self.w[i] += d;
-                    if d.abs() > TORQUE * h * 0.4 {
+                    if d.abs() > torque * h * 0.4 {
                         self.jets |= 1 << (2 * i + (d < 0.0) as usize);
                         out.spent += d.abs();
                     }
@@ -265,7 +282,7 @@ impl Adcs {
                 for i in 0..3 {
                     let left = self.push[i];
                     if left != 0.0 {
-                        let d = left.clamp(-PUSH * h, PUSH * h);
+                        let d = left.clamp(-PUSH * self.power * h, PUSH * self.power * h);
                         self.push[i] = if (left - d).abs() < 1e-9 { 0.0 } else { left - d };
                         let mut v = [0.0; 3];
                         v[i] = d;
@@ -289,7 +306,7 @@ mod tests {
 
     fn around() -> Around {
         let s = State { r: [6800.0, 0.0, 0.0], v: [0.0, 5.0, 5.8] };
-        Around { rel: s, sun: [0.0, 0.0, 1.0], earth: [-1.0, 0.0, 0.0], burn: None, port: None }
+        Around { rel: s, sun: [0.0, 0.0, 1.0], earth: [-1.0, 0.0, 0.0], burn: None, port: None, air: s.v, land: None }
     }
     fn close(a: V3, b: V3) -> bool {
         norm(sub(a, b)) < 1e-6

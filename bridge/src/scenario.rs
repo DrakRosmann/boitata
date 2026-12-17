@@ -3,7 +3,7 @@
 
 use crate::planner::Site;
 use crate::profile::{presets, Profile};
-use crate::simulator::Fail;
+use crate::simulator::{Fail, Start};
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
@@ -23,8 +23,8 @@ pub struct Scenario {
     pub surprise: bool,
     /// Velocidade do tempo; 0 = automática.
     pub speed: f64,
-    /// Começa em órbita, perto de uma estação.
-    pub dock: bool,
+    /// De onde a nave começa.
+    pub from: Start,
 }
 
 impl Scenario {
@@ -43,7 +43,8 @@ pub fn scenarios() -> Vec<Scenario> {
     let clbi = ("Barreira do Inferno, RN", at(-5.9236, -35.1614, 45.0));
     let serrado = ("Campo aberto, GO", at(-15.8750, -49.2300, 780.0));
     let cape = ("Cabo Canaveral, EUA", at(28.5623, -80.5774, 3.0));
-    let s = |id, group, preset, (place, site): (&'static str, Site), wind, rail, fails: &[Fail], speed| Scenario { id, group, preset, place, site, wind, rail, fails: fails.to_vec(), surprise: false, speed, dock: false };
+    let s = |id, group, preset, (place, site): (&'static str, Site), wind, rail, fails: &[Fail], speed| Scenario { id, group, preset, place, site, wind, rail, fails: fails.to_vec(), surprise: false, speed, from: Start::Normal };
+    let iss = ("Órbita baixa, 420 km", cape.1);
     let calm = (90.0, 3.0);
     let up = (0.0, 0.0);
     vec![
@@ -62,7 +63,11 @@ pub fn scenarios() -> Vec<Scenario> {
         s("cubesat", "espaco", "nave", cla, calm, up, &[], 0.0),
         s("observacao", "espaco", "observacao", cla, calm, up, &[], 0.0),
         s("motor_a_menos", "espaco", "observacao", cla, calm, up, &[Fail::Engine], 0.0),
-        Scenario { dock: true, ..s("acoplagem", "espaco", "capsula", ("Órbita baixa, 420 km", cape.1), calm, up, &[], 1.0) },
+        s("tripulada", "espaco", "capsula", cape, calm, up, &[], 0.0),
+        Scenario { from: Start::Near, ..s("acoplagem", "espaco", "capsula", iss, calm, up, &[], 1.0) },
+        Scenario { from: Start::Near, surprise: true, ..s("acoplagem_falhas", "espaco", "capsula", iss, calm, up, &[], 1.0) },
+        Scenario { from: Start::Docked, ..s("volta", "espaco", "capsula", iss, (90.0, 5.0), up, &[], 0.0) },
+        Scenario { from: Start::Moon, ..s("pouso_lua", "espaco", "modulo_lunar", ("Lua, a 15 km do chão", cape.1), calm, up, &[], 0.0) },
         s("geo", "espaco", "geo", cla, calm, up, &[], 0.0),
         s("lua_passagem", "espaco", "lua_passagem", cape, calm, up, &[], 0.0),
         s("lua", "espaco", "lua", cla, calm, up, &[], 0.0),
@@ -81,7 +86,7 @@ mod tests {
         let all = scenarios();
         for s in &all {
             let p = s.profile();
-            assert!(p.check().is_ok() && (s.group == "espaco") == p.space.launcher.is_some(), "{}", s.id);
+            assert!(p.check().is_ok() && (s.group == "espaco" && s.from != Start::Moon) == p.space.launcher.is_some(), "{}", s.id);
             assert_eq!(all.iter().filter(|x| x.id == s.id).count(), 1);
         }
         // A tela Conectar mostra a lista antes de haver ponte, de um arquivo dela.

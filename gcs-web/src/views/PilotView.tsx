@@ -4,13 +4,16 @@
 import { useEffect, useRef, useState } from 'react'
 import { Confirm } from '../components/Fields'
 import { Arc, Ball, CraftArt, drawBall, drawHud, PADICON, Ring, speedLimit, Stick, type Key } from '../components/Pilot'
-import { BODY, elements, norm } from '../lib/astro'
+import { BODY, elements, norm, sub, unit } from '../lib/astro'
 import { dockChecks } from '../lib/attitude'
 import { fmtDuration } from '../lib/format'
 import { num, t as tr } from '../lib/i18n'
 import { BODY_NAME, POINTING, stateName } from '../lib/labels'
-import { pilot } from '../lib/pilot'
+import { pilot, stationAt } from '../lib/pilot'
 import type { PilotScene } from '../lib/pilot-view'
+import { Auto, Chutes, EntryHud, EntryPanel, Gear, Home, LandHud, LandMap, LandPanel, Lost, Meet, ScoreCard } from '../components/PilotDecks'
+import { curve, PadReader, type Handler } from '../lib/gamepad'
+import type { Eye } from '../lib/chase'
 import { DOCKING, station, useChannels } from '../lib/store'
 import { fmtForce, fmtKm, fmtMass } from '../lib/units'
 import type { Pointing } from '../types'
@@ -42,18 +45,32 @@ function Nothing() {
     <div className="nocraft">
       <h2>{tr('Pilotar')}</h2>
       <p>{why}</p>
-      {sim && <button className="btn on" onClick={() => send('sim', { do: { restart: DOCKING } })}>{tr('Treinar a acoplagem na estação')}</button>}
+      {sim && <div className="brow">{[[DOCKING, tr('Treinar a acoplagem na estação')], ['volta', tr('Voltar da estação')], ['pouso_lua', tr('Pousar na Lua')]].map(([id, name], i) => <button key={id} className={`btn ${i ? '' : 'on'}`} onClick={() => send('sim', { do: { restart: id } })}>{name}</button>)}</div>}
       {!sim && <p className="hint">{tr('Para treinar, escolha no simulador o cenário Acoplar na estação.')}</p>}
     </div>
   )
 }
 
+type Mode = 'nose' | 'entry' | 'land'
+const phase = (): Mode => station.telem?.entry ? 'entry' : station.telem?.lander ? 'land' : 'nose'
+/** Vista do nariz, da cápsula na atmosfera ou do pouso na Lua: muda só quando a parte do voo muda. */
+function useMode(): Mode {
+  const [mode, setMode] = useState(phase)
+  useChannels('telemetry')
+  const now = phase()
+  useEffect(() => setMode(now), [now])
+  return mode
+}
+
 function Deck() {
+  const mode = useMode()
+  if (mode === 'entry') return <><div className="pcol left"><EntryPanel /></div><Scene mode={mode} /><div className="pcol right"><Chutes /><Systems /></div><Foot /></>
+  if (mode === 'land') return <><div className="pcol left"><LandPanel /></div><Scene mode={mode} /><div className="pcol right"><LandMap /><Systems /></div><Foot /></>
   return (
     <>
-      <div className="pcol left"><Aim /><section className="pc"><h4>{tr('Horizonte local')}</h4><BallBox /></section><Engine /></div>
-      <Scene />
-      <div className="pcol right"><Systems /><Contact /><Orbit /></div>
+      <div className="pcol left"><Gear /><Aim /><section className="pc"><h4>{tr('Horizonte local')}</h4><BallBox /></section><Engine /></div>
+      <Scene mode={mode} />
+      <div className="pcol right"><Contact /><Meet /><Home /><Systems /><Orbit /></div>
       <Foot />
     </>
   )
@@ -66,13 +83,13 @@ const BallBox = () => <Ball canvas={ballRef} />
 
 const TURNS = [0.1, 1, 10], SPINS = [0.05, 0.2, 1], PUSHES = [0.01, 0.05, 0.2]
 
-function Scene() {
-  const view = useRef<HTMLDivElement>(null), svg = useRef<SVGSVGElement>(null)
+function Scene({ mode }: { mode: Mode }) {
+  const view = useRef<HTMLDivElement>(null), svg = useRef<SVGSVGElement>(null), eye = useRef<Eye | null>(null)
   const [size, setSize] = useState({ w: 900, h: 760 })
   const [flat, setFlat] = useState(false)
   useEffect(() => {
-    const o = new ResizeObserver(() => setSize({ w: svg.current!.clientWidth, h: svg.current!.clientHeight }))
-    o.observe(svg.current!)
+    const o = new ResizeObserver(() => setSize({ w: view.current!.clientWidth, h: view.current!.clientHeight }))
+    o.observe(view.current!)
     return () => o.disconnect()
   }, [])
   useEffect(() => {
@@ -84,7 +101,11 @@ function Scene() {
       if (!l) return
       pilot.view = l
       scene?.render(l)
-      if (svg.current) drawHud(svg.current, l, FOV)
+      eye.current = scene?.eye ?? null
+      if (svg.current) {
+        const st = l.dock ? null : stationAt(l.ms)
+        drawHud(svg.current, l, FOV, st && norm(sub(st.r, l.state.r)) < 60_000 ? unit(sub(st.r, l.state.r)) : null)
+      }
       if (ballRef.current) drawBall(ballRef.current, l)
     }
     raf = requestAnimationFrame(loop)
@@ -93,14 +114,25 @@ function Scene() {
   const { w, h } = size
   const r = Math.round(Math.max(110, Math.min(w * (w < 500 ? 0.44 : 0.36), h * (w < 500 ? 0.42 : 0.36), 290)))
   return (
-    <div className="pscene">
-      <div className="pview" ref={view} role="img" aria-label={tr('Vista do nariz da nave, desenhada a partir da telemetria')} />
-      <svg ref={svg} className={`ahud ${r < 170 ? 'small' : ''}`} viewBox={`${-w / 2} ${-h / 2} ${w} ${h}`} data-r={r}><Ring r={r} /></svg>
+    <div className={`pscene ${mode}`}>
+      <div className="pview" ref={view} role="img" aria-label={mode === 'nose' ? tr('Vista do nariz da nave, desenhada a partir da telemetria') : tr('A nave vista de fora, desenhada a partir da telemetria')} />
+      {mode === 'nose' && <svg ref={svg} className={`ahud ${r < 170 ? 'small' : ''}`} viewBox={`${-w / 2} ${-h / 2} ${w} ${h}`} data-r={r}><Ring r={r} /></svg>}
+      {mode === 'entry' && <EntryHud />}
+      {mode === 'land' && <LandHud eye={eye} fov={FOV} size={size} />}
+      {mode === 'nose' && <Dark />}
       {flat && <p className="pnote">{tr('Vista 3D indisponível: este computador está sem WebGL. Os instrumentos funcionam assim mesmo.')}</p>}
       <Warp />
-      <Sticks />
+      <Lost />
+      <ScoreCard />
+      <Sticks mode={mode} />
     </div>
   )
+}
+
+/** A câmera do porto sem imagem. */
+function Dark() {
+  useChannels('telemetry', 'sim')
+  return pilot.view?.camera?.on === false ? <p className="pdark">{tr('Câmera sem imagem. Siga pelos números.')}</p> : null
 }
 
 /** Com o tempo acelerado, um toque no manche passa voando. */
@@ -108,16 +140,21 @@ function Warp() {
   useChannels('sim', 'telemetry')
   const s = station.sim
   const d = station.telem?.dock
-  if (s && !s.paused && s.rate > 5 && !(d && s.mission?.autopilot) && d?.state !== 'Docked') return <div className="pwarn"><span>{tr('Tempo a {n}×: devagar dá para pilotar.', { n: num(s.rate, 0) })}</span><button className="btn" onClick={() => send('sim', { do: { speed: 1 } })}>{tr('Voltar a 1×')}</button></div>
+  const slow = !s?.mission?.autopilot && s?.mission?.status === 'cruise'
+  if (s && !s.paused && s.rate > 5 && slow && d?.state !== 'Docked') return <div className="pwarn"><span>{tr('Tempo a {n}×: devagar dá para pilotar.', { n: num(s.rate, 0) })}</span><button className="btn" onClick={() => send('sim', { do: { speed: 1 } })}>{tr('Voltar a 1×')}</button></div>
   if (!station.live) return <div className="pwarn bad">{tr('Sem sinal da nave: os números são os últimos recebidos.')}</div>
   return null
 }
 
-function Sticks() {
+function Sticks({ mode }: { mode: Mode }) {
   useChannels('telemetry', 'replay')
   const [way, setWay] = useState<'turn' | 'spin'>('turn')
   const [deg, setDeg] = useState(1), [rate, setRate] = useState(0.2), [push, setPush] = useState(0.05)
+  const [lean, setLean] = useState(15), [go1, setGo] = useState(1)
+  const land = mode === 'land', entry = mode === 'entry'
   const docked = station.telem?.dock?.state === 'Docked'
+  const pad = usePad(mode, docked)
+  if (entry && station.telem?.state !== 'Entry') return null
   const off = !station.canCommand || docked || station.telem?.state === 'Detumble'
   const turn = (axis: number, sign: number) => (way === 'turn' ? send('turn', { axis, deg: sign * deg }) : send('spin', { axis, rate: sign * rate }))
   const go = (x: number, y: number, z: number) => send('translate', { v: [x * push, y * push, z * push] })
@@ -141,14 +178,85 @@ function Sticks() {
     { id: 'r-yr', key: 'arrowright', hint: '→', label: tr('Nariz para a direita'), at: 'e', icon: PADICON.right, go: () => turn(2, 1) },
     { id: 'r-down', key: 'arrowdown', hint: '↓', label: tr('Nariz para baixo'), at: 's', icon: PADICON.down, go: () => turn(1, -1) },
   ]
+  // No pouso os toques mudam a velocidade pedida: para cima, para a direita, para a frente.
+  const ask = (f: number, r: number, u: number) => send('translate', { v: [u * go1, r * go1, f * go1] })
+  const fly: Key[] = [
+    { id: 'l-down', key: 'q', hint: 'Q', label: tr('Descer mais depressa'), at: 'a', icon: PADICON.down, go: () => ask(0, 0, -1) },
+    { id: 'l-fore', key: 'w', hint: 'W', label: tr('Para a frente'), at: 'n', icon: PADICON.fore, go: () => ask(1, 0, 0) },
+    { id: 'l-up', key: 'e', hint: 'E', label: tr('Descer mais devagar'), at: 'b', icon: PADICON.up, go: () => ask(0, 0, 1) },
+    { id: 'l-left', key: 'a', hint: 'A', label: tr('Para a esquerda'), at: 'w', icon: PADICON.left, go: () => ask(0, -1, 0) },
+    { id: 'l-stop', key: 'x', hint: 'X', label: tr('Parar no ar'), at: 'c', icon: PADICON.stop, go: stop },
+    { id: 'l-right', key: 'd', hint: 'D', label: tr('Para a direita'), at: 'e', icon: PADICON.right, go: () => ask(0, 1, 0) },
+    { id: 'l-aft', key: 's', hint: 'S', label: tr('Para trás'), at: 's', icon: PADICON.aft, go: () => ask(-1, 0, 0) },
+  ]
+  // Na reentrada só se gira em torno do nariz: é o que muda o lado da sustentação.
+  const tip: Key[] = [
+    { id: 'b-left', key: 'arrowleft', hint: '←', label: tr('Inclinar para a esquerda'), at: 'w', icon: PADICON.left, go: () => send('turn', { axis: 0, deg: lean }) },
+    { id: 'b-keep', key: 'x', hint: 'X', label: tr('Escudo na frente'), at: 'c', icon: PADICON.stop, go: () => send('point', { mode: 'Entry' }) },
+    { id: 'b-right', key: 'arrowright', hint: '→', label: tr('Inclinar para a direita'), at: 'e', icon: PADICON.right, go: () => send('turn', { axis: 0, deg: -lean }) },
+  ]
+  const note = pad && <p className="padnote" title={pad}>{entry ? tr('Controle ligado: o analógico direito inclina.') : land ? tr('Controle ligado: analógico esquerdo anda, gatilhos sobem e descem, A para.') : tr('Controle ligado: analógico esquerdo e gatilhos empurram, direito gira, A para, B segura o giro, Y mira o porto.')}</p>
+  if (entry) return <div className="sticks one">{note}<Stick title={tr('Inclinar a sustentação')} keys={tip} disabled={!station.canCommand} step={lean} onStep={setLean} steps={[5, 15, 45].map((v) => ({ v, label: `${v}°` }))} /></div>
+  if (land) return <div className="sticks one">{note}<Stick title={tr('Velocidade')} keys={fly} disabled={!station.canCommand || station.telem?.lander?.contact !== 'Flying'} step={go1} onStep={setGo} steps={[0.5, 1, 5].map((v) => ({ v, label: `${num(v, v < 1 ? 1 : 0)} m/s` }))} /></div>
   return (
     <div className="sticks">
+      {note}
       <Stick title={tr('Empurrar')} keys={move} disabled={off || station.telem?.state === 'Safe'} step={push} onStep={setPush} steps={PUSHES.map((v) => ({ v, label: `${num(v * 100, 0)} cm/s` }))} />
       <Stick title={tr('Girar')} keys={spin} disabled={off} step={way === 'turn' ? deg : rate} onStep={way === 'turn' ? setDeg : setRate} steps={(way === 'turn' ? TURNS : SPINS).map((v) => ({ v, label: way === 'turn' ? `${num(v, v < 1 ? 1 : 0)}°` : `${num(v, v < 0.1 ? 2 : v < 1 ? 1 : 0)}°/s` }))}>
         <div className="seg way2" role="group" aria-label={tr('O que cada toque muda')}><button aria-pressed={way === 'turn'} onClick={() => setWay('turn')}>{tr('Ângulo')}</button><button aria-pressed={way === 'spin'} onClick={() => setWay('spin')}>{tr('Velocidade')}</button></div>
       </Stick>
     </div>
   )
+}
+
+/** Giro máximo com o analógico no fim, °/s, e quanto a velocidade pedida muda por segundo no pouso, m/s. */
+const PAD_SPIN = 2, PAD_PUSH = 0.07, PAD_LAND = 4, PAD_BANK = 30
+/** Controle de videogame, enquanto a tela está aberta. Devolve o nome dele. */
+function usePad(mode: Mode, docked: boolean) {
+  const [name, setName] = useState<string | null>(null)
+  const now = useRef({ mode, docked })
+  useEffect(() => { now.current = { mode, docked } })
+  useEffect(() => {
+    const reader = new PadReader()
+    let raf = 0, spun = [0, 0, 0], seen: string | null = null
+    const h: Handler = {
+      push: (v) => {
+        const m = now.current.mode
+        if (m === 'entry') return
+        // No corpo: frente, direita, baixo. No pouso os gatilhos sobem e descem, e o analógico anda.
+        if (m === 'land') send('translate', { v: [v[0] * PAD_LAND, v[1] * PAD_LAND, -v[2] * PAD_LAND] })
+        else send('translate', { v: v.map((x) => x * PAD_PUSH) })
+      },
+      spin: (v) => {
+        if (now.current.mode !== 'nose') return
+        if (v.every((x) => !x)) { spun = [0, 0, 0]; send('point', { mode: 'Manual' }); return }
+        v.forEach((x, axis) => { const d = x * PAD_SPIN - spun[axis]; if (Math.abs(d) > 0.01) send('spin', { axis, rate: d }); spun[axis] = x * PAD_SPIN })
+      },
+      press: (p) => {
+        const m = now.current.mode
+        if (p === 'stop' && m !== 'entry') send('translate', { v: [0, 0, 0] })
+        if (p === 'still' && m !== 'land') send('point', { mode: m === 'entry' ? 'Entry' : 'Manual' })
+        if (p === 'port' && station.telem?.dock) send('point', { mode: 'Dock' })
+      },
+    }
+    let tilt = 0
+    const loop = (t: number) => {
+      raf = requestAnimationFrame(loop)
+      const pads = navigator.getGamepads?.() ?? []
+      const who = station.canCommand && !now.current.docked ? reader.tick([...pads], t, h) : null
+      if (who !== seen) { seen = who; setName(who) }
+      // Na reentrada o analógico direito inclina aos poucos enquanto estiver torto.
+      const p = who && now.current.mode === 'entry' ? pads.find((x) => x?.id === who) : null
+      const x = p ? curve(p.axes[2] ?? 0) : 0
+      if (x && t - tilt > 260) { tilt = t; send('turn', { axis: 0, deg: -x * PAD_BANK * 0.26 }) }
+    }
+    raf = requestAnimationFrame(loop)
+    return () => {
+      cancelAnimationFrame(raf)
+      if (spun.some((x) => x)) send('point', { mode: 'Manual' })
+    }
+  }, [])
+  return name
 }
 
 // ---------- apontar ----------
@@ -220,7 +328,7 @@ function Systems() {
       <h4>{tr('Sistemas')}<span className={`tag ${t.state === 'Safe' ? 'no' : ''}`}>{stateName(t.state)}</span></h4>
       <div className="sys">
         <Arc k={tr('Bateria')} v={sp ? num(sp.soc, 0) : '—'} u="%" part={sp ? sp.soc / 100 : null} cls={low(sp?.soc ?? null, 20, 35)} />
-        <CraftArt jets={t.craft!.jets} engine={j.thrust > 0} capsule={(p?.payload_kg ?? 0) > 3000 && p?.mission === 'earth'} />
+        <CraftArt jets={t.craft!.jets} engine={j.thrust > 0} capsule={(p?.payload_kg ?? 0) > 3000 && !!p?.capsule} />
         <Arc k={tr('Propelente')} v={part === null ? '—' : num(part * 100, part > 0.995 ? 0 : 1)} u="%" part={part} cls={low(part, 0.1, 0.25)} />
         <Arc k={sp?.sunlit ? tr('Ao sol') : tr('Na sombra')} v={sp ? `${net >= 0 ? '+' : '−'}${num(Math.abs(net), 1)}` : '—'} u="W" part={sp ? sp.solar_w / Math.max(1e-6, sp.solar_w + sp.load_w) : null} />
         <div className="sysn"><b>{fmtMass(j.prop)}</b><span>{tr('nos tanques')}</span><b>{dv === null ? '—' : `${num(dv, dv < 100 ? 1 : 0)} m/s`}</b><span>{tr('ainda dá')}</span></div>
@@ -246,7 +354,7 @@ function Contact() {
     <section className="pc">
       <h4>{tr('Porto')}<span className={`tag ${d.state === 'Docked' || (go && d.state === 'Free') ? 'go' : d.state === 'Free' ? '' : 'no'}`}>{d.state === 'Docked' ? tr('acoplada') : d.state === 'Bounced' ? tr('encostou torto') : d.state === 'Crashed' ? tr('bateu') : go ? tr('pode encostar') : tr('ainda não')}</span></h4>
       {d.state === 'Docked'
-        ? <><p className="hint">{tr('Presa e selada. Para sair, solte as travas: as molas afastam a nave.')}</p><Confirm className="btn" disabled={!station.canCommand} ask={tr('Soltar mesmo?')} onConfirm={() => station.uplink('Undock')}>{tr('Soltar do porto')}</Confirm></>
+        ? <><p className="hint">{tr('Presa e selada. Para sair, solte as travas: as molas afastam a nave.')}</p>{station.sim?.mission && !auto && <Auto on="" off={tr('Deixar o piloto automático voltar')} />}<Confirm className="btn" disabled={!station.canCommand} ask={tr('Soltar mesmo?')} onConfirm={() => station.uplink('Undock')}>{tr('Soltar do porto')}</Confirm></>
         : <>
           <table className="checks"><tbody>{rows.map((r) => <tr key={r.id} className={r.ok ? 'ok' : ''}><td aria-label={r.ok ? tr('dentro do limite') : tr('fora do limite')}>{r.ok ? '✓' : '·'}</td><th>{CHECK[r.id][0]()}</th><td>{num(r.value, CHECK[r.id][2]).replace('-', '−')}{CHECK[r.id][1] === '°' ? '' : ' '}{CHECK[r.id][1]}</td><td>≤ {num(r.limit, CHECK[r.id][2])}</td></tr>)}</tbody></table>
           {fast && <p className="warnbox">{tr('Depressa demais para esta distância. Freie até {v} m/s.', { v: num(speedLimit(d.pos[0]), 2) })}</p>}
@@ -281,7 +389,8 @@ function Orbit() {
 function Foot() {
   useChannels('telemetry', 'sim', 'replay')
   const t = station.telem!, c = t.craft!, d = t.dock
-  const now = d?.state === 'Docked' ? tr('Acoplada na estação') : d ? tr('Aproximação, a {d} m do porto', { d: num(Math.hypot(...d.pos), 0) }) : stateName(t.state)
+  const g = t.lander, phase = station.sim?.mission?.phase
+  const now = g ? (g.contact === 'Down' ? tr('Pousada na Lua') : g.contact === 'Crashed' ? tr('Bateu na Lua') : tr('Descendo na Lua')) : phase === 'chase' ? tr('Alcançando a estação') : phase === 'home' ? tr('Voltando para casa') : d?.state === 'Docked' ? tr('Acoplada na estação') : d ? tr('Aproximação, a {d} m do porto', { d: num(Math.hypot(...d.pos), 0) }) : stateName(t.state)
   const acts = [(c.jets >> 6) && tr('empurrando'), (c.jets & 63) && tr('girando'), t.traj!.thrust > 0 && tr('motor principal aceso')].filter(Boolean).join(', ')
   return (
     <footer className="pfoot">

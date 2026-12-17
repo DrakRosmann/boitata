@@ -50,6 +50,8 @@ O veículo simulado usa mais dois, `0x300` e `0x030`: veja [Controles do simulad
 | 12 | Trajetória | nave, 4 Hz | `epoch_ms u64, x f64, y f64, z f64, vx f64, vy f64, vz f64, thrust_n f32, prop_kg f32, mass_kg f32, stage u8, engines u8` (TEME, km e km/s; `engines`: motores acesos, 255 = não se sabe; pacotes antigos não têm esse último byte) |
 | 13 | Atitude | nave, 5 Hz | `t_ms u32, mode u8, qw qx qy qz i16, gw gx gy gz i16, rate i16×3 (0,001°/s), jets u16` |
 | 14 | Porto | nave perto de uma estação, 5 Hz | `t_ms u32, state u8, x y z f32 (m), vx vy vz f32 (m/s), pw px py pz i16` |
+| 15 | Reentrada | cápsula na atmosfera, 5 Hz | `t_ms u32, acc f32 (m/s²), flux f32 (kW/m²), shield_c i16, mains u8, fitted u8` (principais abertos, de quantos) |
+| 16 | Pouso com motor | nave descendo, 5 Hz | `t_ms u32, contact u8, h x y f32 (m), vx vy vz f32 (m/s), wx wy wz f32 (pedida), throttle u8 (%), pw px py pz i16` |
 
 O eixo x do corpo aponta para o nariz, e o z, em pé na rampa, para o sul: sem bússola, é disso que sai o rumo
 `tilt_az` (0 = norte, 90 = leste). `alt` é a altura sobre a rampa; `alt_msl`, a do GPS. As cópias de um
@@ -59,7 +61,8 @@ evento têm o mesmo `n`.
 
 **state:** 0 ligando, 1 no chão, 2 armado, 3 motor queimando, 4 subida livre, 5 depois do apogeu, 6 no piloto,
 7 no principal, 8 pousado, 10 balão subindo, 11 sonda descendo, 20 estabilizando, 21 modo seguro,
-22 nominal, 23 ciência, 24 descarregando dados.
+22 nominal, 23 ciência, 24 descarregando dados, 25 na atmosfera, 26 nos paraquedas de freio, 27 nos principais,
+28 pousada. Os quatro últimos são consequência do voo: não se pede um deles pelo comando 11.
 
 **flags do veículo (bit):** 0 armado, 1 GPS, 2 barômetro, 3 IMU, 4 gravando, 5 bateria fraca, 6 barômetro
 ignorado (transônico), 7 apitando, 8 chave de fábrica, 9 carga útil ligada.
@@ -73,7 +76,8 @@ ignorado (transônico), 7 apitando, 8 chave de fábrica, 9 carga útil ligada.
 14 estouro do balão, 15 linha cortada, 16 mudou de modo, 17 bateria fraca, 18 temporizador de reserva,
 19 abertura à mão, 20 modo seguro, 21 reiniciou em voo e continuou (`arg` = fase retomada),
 22 coifa solta, 23 nave solta em órbita, 24 e 25 motor da nave aceso e apagado (`arg` = estágio),
-26 acoplada, 27 solta do porto, 28 encostou fora dos limites. Depois de um 21 a
+26 acoplada, 27 solta do porto, 28 encostou fora dos limites,
+29 entrou na atmosfera. Depois de um 21 a
 `sessão` muda, mas `t_ms` e `n` continuam de onde estavam.
 
 Exemplo: apogeu (evento 5, sequência 42) aos 18,25 s, com 1680,5 m e −0,25 m/s.
@@ -92,7 +96,10 @@ No pacote do porto, x entra no porto, y vai para a direita e z para baixo. `x` �
 positivo é a nave chegando.
 
 **mode:** 0 livre, 1 parada em relação às estrelas, 2 progrado, 3 retrógrado, 4 normal, 5 antinormal, 6 para cima,
-7 para o chão, 8 Sol, 9 Terra, 10 próxima queima, 11 porto, 12 à mão.
+7 para o chão, 8 Sol, 9 Terra, 10 próxima queima, 11 porto, 12 à mão,
+13 escudo na frente, 14 pouso com motor.
+
+**contact do pouso:** 0 voando, 1 pousada, 2 bateu.
 
 **state do porto:** 0 livre, 1 acoplada, 2 encostou torto e voltou, 3 bateu.
 
@@ -106,7 +113,7 @@ Carga: `cmd u8, contador u32, argumentos, assinatura 8 bytes`.
 |---|---|---|
 | 1 ping | os dois | |
 | 2 armar, 3 desarmar | veículo | |
-| 4 abrir paraquedas | foguete em voo, sem motor | `u8` 0 piloto, 1 principal |
+| 4 abrir paraquedas | foguete em voo, sem motor; cápsula na atmosfera, abaixo de 9 km | `u8` 0 piloto (ou de freio), 1 principal |
 | 5 mudar parâmetro | veículo no chão | `index u8, value f32` |
 | 6 listar parâmetros | veículo | |
 | 7 apitar, 12 carga útil | veículo | `u8` 0 ou 1 |
@@ -118,9 +125,10 @@ Carga: `cmd u8, contador u32, argumentos, assinatura 8 bytes`.
 | 15 apontar | nave | `u8` mode |
 | 16 girar o alvo | nave | `eixo u8, i16` (0,01°) |
 | 17 mudar o giro | nave | `eixo u8, i16` (0,001°/s) |
-| 18 empurrar | nave | `i16×3` (mm/s, eixos do corpo); tudo zero cancela o que falta e, perto de uma estação, para em relação ao porto |
+| 18 empurrar | nave | `i16×3` (mm/s, eixos do corpo); tudo zero cancela o que falta e, perto de uma estação, para em relação ao porto. No pouso com motor, muda a velocidade pedida (x para cima, y à direita, z para a frente), e tudo zero para no ar |
 | 19 acender o motor | nave | `f32` (m/s) |
 | 20 apagar o motor, 21 soltar do porto | nave | |
+| 22 trocar equipamento | nave | `u8` qual, `u8` posição: 0 propulsores (0 todos, 1 fecha o grupo A, 2 fecha o B); 1 sensor de aproximação (0 principal, 1 reserva) |
 | 32 armar, 33 desarmar, 34 acender | caixa | |
 | 35 sirene | caixa | `u8` 0 ou 1 |
 
@@ -128,8 +136,9 @@ Carga: `cmd u8, contador u32, argumentos, assinatura 8 bytes`.
 **reason:** 1 não está no chão, 2 não está armado, 3 faltam sensores, 4 sem continuidade, 5 bateria fraca,
 6 chave desligada, 7 fase errada, 8 inclinado demais, 9 ainda no chão, 10 não é para este veículo.
 
-Os comandos 15 a 21 só são aceitos por uma nave solta do lançador que tenha controle de atitude; sem ele, a resposta
-é *faltam sensores*. No modo seguro ela só aceita apontar e apagar o motor; enquanto estabiliza, só apagar o motor.
+Os comandos 15 a 22 só são aceitos por uma nave solta do lançador que tenha controle de atitude; sem ele, a resposta
+é *faltam sensores*. No modo seguro ela só aceita apontar, trocar equipamento e apagar o motor; enquanto estabiliza, só trocar equipamento e
+apagar o motor; na atmosfera não empurra, e no paraquedas também não gira.
 
 ### Assinatura
 

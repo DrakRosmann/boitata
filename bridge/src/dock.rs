@@ -4,8 +4,8 @@
 //! vão. Os eixos do porto são os do horizonte local: x para dentro dele, y à direita, z para baixo.
 
 use crate::adcs::{Adcs, Around, Quat};
-use crate::astro::State;
-use crate::physics::{add, cross, norm, scale, sub, V3};
+use crate::astro::{unit, Body, State};
+use crate::physics::{add, cross, dot, norm, scale, sub, V3};
 use boitata_core::msg::Docking;
 
 /// Do centro da estação ao porto, e do centro da nave ao anel dela, m no próprio corpo.
@@ -30,6 +30,10 @@ pub struct Station {
     told: f64,
     /// Distância no passo anterior, para saber de que lado veio.
     last: f64,
+    /// Como encostou: fora do eixo (m), chegando e de lado (m/s), nariz e rolamento (graus).
+    pub contact: [f64; 5],
+    /// Toques fora dos limites até agora.
+    pub hits: u32,
 }
 
 /// Onde o porto está, visto do anel da nave, nos eixos do porto: m e m/s.
@@ -41,14 +45,14 @@ pub struct View {
 }
 
 fn around(s: &State) -> Around {
-    Around { rel: *s, sun: [1.0, 0.0, 0.0], earth: [1.0, 0.0, 0.0], burn: None, port: None }
+    Around { rel: *s, sun: [1.0, 0.0, 0.0], earth: [1.0, 0.0, 0.0], burn: None, port: None, air: s.v, land: None }
 }
 
 impl Station {
     /// A `gap` (m, nos eixos do porto: quanto falta em x, para a direita e para baixo) do anel de uma
     /// nave alinhada. Devolve também a nave, parada em relação ao porto.
     pub fn near(craft: State, gap: V3) -> (Station, State) {
-        let s = Station { s: craft, state: Docking::Free, told: 0.0, last: gap[0] };
+        let s = Station { s: craft, state: Docking::Free, told: 0.0, last: gap[0], contact: [0.0; 5], hits: 0 };
         let (q, w, p) = s.port();
         let ring = sub(p.r, scale(q.out(gap), 1e-3));
         let r = sub(ring, scale(q.out(RING), 1e-3));
@@ -112,12 +116,14 @@ impl Station {
         let drift = v.vel[1].hypot(v.vel[2]);
         let (tilt, roll) = self.angles(c);
         if front && side <= LATERAL && v.vel[0] <= CLOSING && drift <= SIDE_SPEED && tilt <= ANGLE && roll.abs() <= ANGLE {
+            self.contact = [side, v.vel[0], drift, tilt, roll.abs()];
             self.state = Docking::Docked;
             return self.hold(s, c);
         }
         let hit = if front { v.vel[0] } else { drift.max(v.vel[0].abs()) };
         self.state = if hit > CRASH { Docking::Crashed } else { Docking::Bounced };
         self.told = 4.0;
+        self.hits += 1;
         // Volta por onde veio, mais devagar, e ganha um giro.
         let q = self.port().0;
         let back = if front { [-1.3 * v.vel[0].max(0.02), -0.5 * v.vel[1], -0.5 * v.vel[2]] } else { [0.0, -1.3 * v.vel[1], -1.3 * v.vel[2]] };
@@ -144,20 +150,54 @@ impl Station {
         true
     }
 
-    /// Piloto de aproximação: o empurrão (m/s, no corpo) que falta para a velocidade certa daqui.
-    pub fn guide(&self, s: &State, c: &Adcs) -> V3 {
-        let v = self.view(s, c);
+    /// Estação numa órbita redonda, `ahead` graus à frente da nave, no plano dela.
+    pub fn ahead(craft: &State, alt: f64, ahead: f64) -> Station {
+        let (u, n) = (unit(craft.r), unit(cross(craft.r, craft.v)));
+        // Um pouco fora do plano: o lançador não acerta em cheio.
+        let n = unit(add(n, scale(u, 3e-4)));
+        let u = unit(sub(u, scale(n, dot(u, n))));
+        let a = ahead.to_radians();
+        let d = add(scale(u, a.cos()), scale(cross(n, u), a.sin()));
+        let r = Body::Earth.radius() + alt;
+        Station { s: State { r: scale(d, r), v: scale(cross(n, d), (Body::Earth.mu() / r).sqrt()) }, state: Docking::Free, told: 0.0, last: 1e9, contact: [0.0; 5], hits: 0 }
+    }
+    /// Com a nave já presa no porto.
+    pub fn docked(s: State, c: &mut Adcs) -> (Station, State) {
+        let (mut st, mut craft) = Station::near(s, [0.0; 3]);
+        st.state = Docking::Docked;
+        st.hold(&mut craft, c);
+        (st, craft)
+    }
+
+    fn push(&self, c: &Adcs, need: V3) -> V3 {
+        c.q.inv().out(self.port().0.out(need))
+    }
+
+    /// Piloto de aproximação: o empurrão (m/s, no corpo) que falta para a velocidade certa daqui. `v` é o
+    /// que o sensor mede.
+    pub fn guide(&self, v: &View, c: &Adcs) -> V3 {
         let (x, side) = (v.pos[0], v.pos[1].hypot(v.pos[2]));
         let (tilt, roll) = self.angles(c);
         // Só avança com a mira boa e dentro de um cone; perto demais e torto, recua.
         let good = side < 0.06 + 0.04 * x && tilt < 2.0 && roll.abs() < 2.0;
-        let ahead = if good { (x * 0.02).clamp(0.08, 1.2) } else if x < 5.0 { -0.1 } else { 0.0 };
-        let aim = |d: f64| (d * 0.06).clamp(-0.6, 0.6);
-        let want = [ahead, aim(v.pos[1]), aim(v.pos[2])];
-        let need = sub(want, v.vel);
+        let ahead = if good { (x * 0.02).clamp(0.08, 1.2 + x * 0.0012) } else if x < 5.0 { -0.1 } else { 0.0 };
+        let most = 0.6 + x.abs() * 0.0012;
+        let aim = |d: f64| (d * 0.06).clamp(-most, most);
+        let need = sub([ahead, aim(v.pos[1]), aim(v.pos[2])], v.vel);
         // Não fica corrigindo milímetros por segundo.
         let dead = if x < 10.0 { 0.005 } else { 0.02 };
-        if norm(need) < dead { [0.0; 3] } else { c.q.inv().out(self.port().0.out(need)) }
+        if norm(need) < dead { [0.0; 3] } else { self.push(c, need) }
+    }
+
+    /// Indo embora: recua pelo eixo até uns 250 m e segue por baixo, sem voltar.
+    pub fn leave(&self, v: &View, c: &Adcs) -> V3 {
+        let x = v.pos[0];
+        if x > 250.0 {
+            return [0.0; 3];
+        }
+        let aim = |d: f64| if x < 60.0 { (d * 0.03).clamp(-0.1, 0.1) } else { 0.0 };
+        let need = sub([-(0.1 + x * 0.012), aim(v.pos[1]), aim(v.pos[2])], v.vel);
+        if norm(need) < 0.02 { [0.0; 3] } else { self.push(c, need) }
     }
 
     /// O empurrão (m/s, no corpo) que para o centro da nave em relação ao porto. O anel fica longe do centro e

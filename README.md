@@ -28,9 +28,10 @@ desktop junta tudo numa janela: veja [`desktop/`](desktop/).
 
 ## O que faz
 
-**Treinar.** Vinte e dois cenários prontos: do primeiro foguete com motor C ao dia de vento forte, com o paraquedas que
+**Treinar.** Vinte e seis cenários prontos: do primeiro foguete com motor C ao dia de vento forte, com o paraquedas que
 não abre, o rádio que some ou uma falha surpresa; balões; e missões espaciais inteiras, da contagem à órbita baixa, à
-geoestacionária, à Lua, a Marte ou a Vênus. O lançador sobe da rampa, solta a nave em órbita, e um piloto
+geoestacionária, à Lua, a Marte ou a Vênus, e uma missão tripulada completa, que acopla numa estação e volta para
+o mar. O lançador sobe da rampa, solta a nave em órbita, e um piloto
 automático faz as queimas, confere a rota e corrige. Dá para pausar, acelerar até um dia por segundo, pular para o próximo
 acontecimento, provocar falhas no meio do voo ou desligar o piloto automático e voar com o seu plano.
 
@@ -85,9 +86,25 @@ conta e se a estação vai estar vendo a nave na hora.
 a velocidade de rolagem, arfagem e guinada, uma bola de horizonte e dois manches, um para empurrar e outro para girar,
 na tela ou no teclado. A nave também aponta sozinha para onde vai, para o Sol, para o chão ou para o porto. O cenário
 *Acoplar na estação* começa a 180 m do porto, com a nave torta; o painel diz quando os limites de contato estão
-cumpridos, e o piloto automático faz o resto se você pedir.
+cumpridos, e o piloto automático faz o resto se você pedir. Em *Acoplar com falha surpresa* um propulsor emperra, o sensor de
+aproximação mente ou a câmera apaga, e cabe a você descobrir qual e contornar. No fim sai uma nota, com precisão, tempo
+e propelente gasto.
+
+Um controle de videogame ligado ao computador também serve: o analógico esquerdo e os gatilhos empurram, o direito gira, A
+para, B segura o giro e Y mira o porto.
 
 ![Chegando ao porto da estação, vista do nariz](docs/img/pilotar.jpg)
+
+Na *Volta da estação* a nave solta as travas, freia e atravessa a atmosfera. A tela mostra o calor no escudo, a força G e onde
+ela vai cair, e você inclina a sustentação para corrigir. Os paraquedas abrem sozinhos, na altura certa, ou à mão.
+
+![Cápsula na reentrada, com o escudo quente](docs/img/reentrada.jpg)
+
+No *Pouso na Lua* a nave começa a 15 km do chão. Cada toque muda a velocidade que você quer, e o computador inclina a nave e
+regula o motor. O painel mostra altura, velocidade, distância até o alvo e quanto tempo o propelente ainda segura a nave no
+ar. O chão tem crateras, e o trem de pouso aguenta pouco.
+
+![Descendo na Lua com motor](docs/img/pouso-lua.jpg)
 
 **Analisar.** Gráficos, exportação em CSV e KML, diário de voos. Tudo o que passa pelo rádio é gravado e pode
 ser reproduzido. O computador de bordo também grava o voo inteiro na memória dele: depois do pouso, a estação baixa
@@ -117,7 +134,8 @@ fábrica, que é pública.
   piloto automático e a subida guiada existem só dentro do simulador.
 * **Pilotar só funciona no simulador, por enquanto.** Os comandos são do protocolo e vão assinados, mas o firmware
   daqui não tem controle de atitude e os recusa. Uma nave de verdade precisa do controle dela, que os receba e mande
-  o pacote de atitude. A acoplagem é para treinar: a física é simplificada e a estação é inventada.
+  o pacote de atitude. Acoplagem, reentrada e pouso na Lua são para treinar: a física é
+  simplificada, e a estação, a cápsula e o chão são inventados.
 * **O plano de manobras não serve para navegar uma nave de verdade.** As queimas contam como instantâneas, não
   há arrasto nem pressão da luz, e as posições da Lua e dos planetas erram até uns minutos de arco. Serve para
   escolher datas, motores e propelente, e para aprender.

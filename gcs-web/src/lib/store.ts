@@ -86,8 +86,9 @@ export interface MapApi {
   fit: (pts: LatLon[]) => void
 }
 
-/** Cenário que já começa com a nave perto do porto. */
+/** Cenário que já começa com a nave perto do porto, e os que começam com ela para pilotar. */
 export const DOCKING = 'acoplagem'
+const PILOTED = [DOCKING, 'acoplagem_falhas', 'volta', 'pouso_lua']
 const MAX_SAMPLES = 60_000
 
 class Station {
@@ -338,9 +339,9 @@ class Station {
         this.sim = m.sim
         if (was && m.sim && was.run !== m.sim.run) {
           this.addLog('ok', tr('Simulador recomeçado'), true)
-          this.setView(m.sim.scenario === DOCKING ? 'pilot' : m.sim.mission && m.sim.mission.status !== 'pad' ? 'orbit' : 'launch')
+          this.setView(PILOTED.includes(m.sim.scenario ?? '') ? 'pilot' : m.sim.mission && m.sim.mission.status !== 'pad' ? 'orbit' : 'launch')
         }
-        if (!was && m.sim?.scenario === DOCKING && (this.view === 'launch' || this.view === 'plan')) this.setView('pilot')
+        if (!was && PILOTED.includes(m.sim?.scenario ?? '') && (this.view === 'launch' || this.view === 'plan')) this.setView('pilot')
         if (was?.mission && m.sim?.mission && was.mission.status !== m.sim.mission.status) {
           if (m.sim.mission.status === 'done') this.addLog('ok', tr('Missão cumprida'), true)
           if (m.sim.mission.status === 'failed') this.addLog('error', tr('Missão perdida'))

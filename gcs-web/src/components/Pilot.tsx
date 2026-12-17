@@ -13,7 +13,7 @@ const signed = (v: number, d: number) => `${v > 0.5 * 10 ** -d ? '+' : ''}${num(
 // ---------- o anel ----------
 
 /** Marcas no céu: onde ficam as direções que interessam. */
-const MARKS = ['pro', 'retro', 'nor', 'anti', 'out', 'nadir', 'sun', 'goal', 'path'] as const
+const MARKS = ['pro', 'retro', 'nor', 'anti', 'out', 'nadir', 'sun', 'goal', 'path', 'port'] as const
 type Mark = (typeof MARKS)[number]
 const SHAPE: Record<Mark, ReactNode> = {
   pro: <><circle r="7" /><path d="M0-7v-6M-7 0h-6M7 0h6" /></>,
@@ -25,23 +25,24 @@ const SHAPE: Record<Mark, ReactNode> = {
   sun: <><circle r="5" /><path d="M0-8v-4M0 8v4M-8 0h-4M8 0h4M-6-6l-3-3M6 6l3 3M-6 6l-3 3M6-6l3-3" /></>,
   goal: <><circle r="13" /><path d="M0-17v8M0 17V9M-17 0h8M17 0H9" /></>,
   path: <path d="M0-9 9 0 0 9-9 0zM0-3v6M-3 0h6" />,
+  port: <path d="M-4-5h8V5h-8zM-13-4h6v8h-6zM7-4h6v8H7z" />,
 }
-const markName = (m: Mark) => ({ pro: tr('progrado'), retro: tr('retrógrado'), nor: tr('normal'), anti: tr('antinormal'), out: tr('para cima'), nadir: tr('para o chão'), sun: tr('Sol'), goal: '', path: tr('para onde vai') })[m]
+const markName = (m: Mark) => ({ pro: tr('progrado'), retro: tr('retrógrado'), nor: tr('normal'), anti: tr('antinormal'), out: tr('para cima'), nadir: tr('para o chão'), sun: tr('Sol'), goal: '', path: tr('para onde vai'), port: tr('estação') })[m]
 
 /** Direções, no referencial inercial, das marcas que valem agora. */
-function marks(l: Live): Partial<Record<Mark, V3>> {
+function marks(l: Live, port: V3 | null): Partial<Record<Mark, V3>> {
   const goal = rotate(l.dock ? l.dock.q : l.goal, [1, 0, 0])
   // Perto do porto interessa para onde a nave anda em relação a ele, e não em volta da Terra.
   if (l.dock) return { goal, ...(l.dock.state !== 'Docked' && Math.hypot(...l.dock.vel) > 0.01 && l.dock.vel[0] > 0 ? { path: unit(rotate(l.dock.q, l.dock.vel)) } : {}) }
-  return { ...directions(l.rel), sun: unit(sub(position('sun', l.ms), l.state.r)), goal }
+  return { ...directions(l.rel), sun: unit(sub(position('sun', l.ms), l.state.r)), goal, ...(port ? { port } : {}) }
 }
 
 /** Desenha tudo que se move a cada quadro; `fov` é o da câmera, na vertical. */
-export function drawHud(svg: SVGSVGElement, l: Live, fov: number) {
+export function drawHud(svg: SVGSVGElement, l: Live, fov: number, port: V3 | null = null) {
   const w = svg.clientWidth, h = svg.clientHeight
   if (!w || !h) return
   const back = qinv(l.q), k = h / 2 / Math.tan((fov * Math.PI) / 360)
-  const at = marks(l)
+  const at = marks(l, port)
   const R = +svg.dataset.r!
   for (const m of MARKS) {
     const g = svg.querySelector<SVGGElement>(`[data-m=${m}]`)!

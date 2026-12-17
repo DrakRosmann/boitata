@@ -7,7 +7,7 @@
 use crate::auth::{Guard, Key, Verdict, DEFAULT_KEY};
 use crate::estimator::{pressure_altitude, Estimator, Meas};
 use crate::frame::Packet;
-use crate::msg::{self, deploy, flag, id, Ack, AckResult, Attitude, Class, Cmd, Command, Docking, Env, Event, EventCode, Nav, Orbit, Param, Pointing, Reason, Space, State, Status, Target, Trajectory};
+use crate::msg::{self, deploy, flag, id, Ack, AckResult, Attitude, Class, Cmd, Command, Contact, Docking, Entry, Env, Equipment, Event, EventCode, Lander, Nav, Orbit, Param, Pointing, Reason, Space, State, Status, Target, Trajectory};
 use crate::params::{self, Params};
 use crate::resume::{self, Snapshot};
 use crate::G0;
@@ -55,6 +55,10 @@ pub struct Sensors {
     pub attitude: Option<Attitude>,
     /// Do sensor de aproximação, com um porto à vista.
     pub target: Option<Target>,
+    /// Do escudo térmico, na reentrada.
+    pub entry: Option<Entry>,
+    /// Do radar de pouso.
+    pub lander: Option<Lander>,
     /// Chaves do lançador: coifa largada, nave solta.
     pub fairing: bool,
     pub separated: bool,
@@ -71,6 +75,7 @@ pub enum Guide {
     Burn(f32),
     Cut,
     Undock,
+    Switch(Equipment, u8),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -129,7 +134,11 @@ pub struct FlightComputer {
     next_param: u32,
     next_traj: u32,
     next_att: u32,
+    next_entry: u32,
     docking: u8,
+    contact: u8,
+    /// Estágio da nave no passo anterior.
+    craft_stage: u8,
     fairing: bool,
     burning: bool,
     out: Outputs,
@@ -209,7 +218,10 @@ impl FlightComputer {
             next_param: 0,
             next_traj: 0,
             next_att: 0,
+            next_entry: 0,
             docking: 0,
+            contact: 0,
+            craft_stage: 0,
             fairing: false,
             burning: false,
             out: Outputs::default(),
@@ -332,7 +344,7 @@ impl FlightComputer {
         let dt = dt_ms as f32 / 1000.0;
 
         if self.craft() {
-            self.step_space();
+            self.step_space(dt_ms);
         } else {
             self.estimate(dt);
             match self.class {
@@ -637,7 +649,7 @@ impl FlightComputer {
             }
             if self.commanded[ch] && self.s.opened[ch] && !self.confirmed[ch] {
                 self.confirmed[ch] = true;
-                if self.class == Class::Rocket {
+                if self.class != Class::Probe {
                     self.event(if ch == 0 { EventCode::DrogueOk } else { EventCode::MainOk }, 0);
                 }
             }
@@ -646,21 +658,54 @@ impl FlightComputer {
     }
 
     fn step_landing(&mut self) {
-        if !matches!(self.state, State::Drogue | State::Main | State::Ballistic | State::Descent) {
+        if !matches!(self.state, State::Drogue | State::Main | State::Ballistic | State::Descent | State::Entry | State::Drogues | State::Mains) {
             self.land_ref = (self.s.t_ms, self.est.h);
             return;
         }
         if (self.est.h - self.land_ref.1).abs() > 5.0 {
             self.land_ref = (self.s.t_ms, self.est.h);
         } else if self.s.t_ms.wrapping_sub(self.land_ref.0) > 10_000 {
-            self.enter(State::Landed);
+            self.enter(if self.craft() { State::Down } else { State::Landed });
             // O apito ajuda a achar no mato.
             self.buzzer = true;
             self.event(EventCode::Landed, 0);
         }
     }
 
-    fn step_space(&mut self) {
+    /// Cápsula voltando: reconhece a atmosfera e abre os paraquedas pela altitude.
+    fn step_entry(&mut self, dt_ms: u32) {
+        if let Some(p) = self.s.pressure.filter(|p| *p > 20_000.0) {
+            // Aqui embaixo o barômetro é mais rápido que o GPS.
+            self.est.h = pressure_altitude(p, 101_325.0);
+        }
+        let chutes = self.s.ready[0] || self.s.ready[1] || self.commanded[0];
+        let h = self.est.h;
+        let (drogue, main) = (self.p(params::DROGUE_ALT).max(1000.0), self.p(params::MAIN_ALT));
+        match self.state {
+            State::Detumble | State::Safe | State::Nominal | State::Science | State::Downlink => {
+                if Self::held(&mut self.hold_ms, chutes && h < 122_000.0 && self.est.v < -30.0, dt_ms, 1000) {
+                    self.payload = false;
+                    self.enter(State::Entry);
+                    self.event(EventCode::Entry, 0);
+                }
+            }
+            State::Entry if Self::held(&mut self.hold_ms, h < drogue, dt_ms, 200) => {
+                self.enter(State::Drogues);
+                self.open(0, EventCode::DrogueCmd);
+            }
+            State::Drogues if Self::held(&mut self.hold_ms, h < main, dt_ms, 200) => {
+                self.enter(State::Mains);
+                self.open(1, EventCode::MainCmd);
+            }
+            _ => {}
+        }
+        if self.state >= State::Entry {
+            self.step_deploy();
+            self.step_landing();
+        }
+    }
+
+    fn step_space(&mut self, dt_ms: u32) {
         if let Some(g) = self.s.gps.filter(|g| g.fix >= 3) {
             (self.est.h, self.est.v) = (g.alt_msl, g.vu);
         }
@@ -669,6 +714,10 @@ impl FlightComputer {
             if on != self.burning {
                 self.burning = on;
                 self.event(if on { EventCode::BurnStart } else { EventCode::BurnEnd }, t.stage);
+            }
+            let was = core::mem::replace(&mut self.craft_stage, t.stage);
+            if was > 0 && t.stage > was {
+                self.event(EventCode::Staging, was);
             }
         }
         if let Some(t) = self.s.target.filter(|t| t.state != self.docking) {
@@ -679,6 +728,21 @@ impl FlightComputer {
                 _ if was == Docking::Docked as u8 => self.event(EventCode::Undocked, 0),
                 _ => {}
             }
+        }
+        if let Some(l) = self.s.lander.filter(|l| l.contact != self.contact) {
+            self.contact = l.contact;
+            match Contact::from_u8(l.contact) {
+                Some(Contact::Down) => {
+                    self.enter(State::Down);
+                    self.event(EventCode::Landed, 0);
+                }
+                Some(Contact::Crashed) => self.event(EventCode::HardContact, Docking::Crashed as u8),
+                _ => {}
+            }
+        }
+        self.step_entry(dt_ms);
+        if self.state > State::Downlink {
+            return;
         }
         let Some(sp) = self.s.space else { return };
         let rate = [sp.rate_x, sp.rate_y, sp.rate_z].iter().map(|r| (*r as i32).abs()).max().unwrap_or(0);
@@ -795,11 +859,14 @@ impl FlightComputer {
             },
             Cmd::Deploy => {
                 let ch = c.arg_u8().filter(|v| *v < 2).ok_or(invalid)? as usize;
-                if self.class != Class::Rocket {
+                if self.class != Class::Rocket && !self.craft() {
                     return Err(Reason::WrongVehicle);
                 }
                 // Nunca no chão nem com o motor queimando.
                 match self.state {
+                    // Alto demais, o ar rasga o paraquedas.
+                    State::Entry | State::Drogues | State::Mains if self.est.h < 9000.0 => {}
+                    _ if self.craft() => return Err(Reason::BadState),
                     State::Coast | State::Ballistic | State::Drogue | State::Main => {}
                     State::Boost => return Err(Reason::BadState),
                     _ => return Err(Reason::StillOnGround),
@@ -807,7 +874,12 @@ impl FlightComputer {
                 self.commanded[ch] = false;
                 self.event(EventCode::ManualDeploy, ch as u8);
                 self.open(ch, if ch == 0 { EventCode::DrogueCmd } else { EventCode::MainCmd });
-                self.enter(if ch == 0 { State::Drogue } else { State::Main });
+                self.enter(match (self.craft(), ch) {
+                    (true, 0) => State::Drogues,
+                    (true, _) => State::Mains,
+                    (false, 0) => State::Drogue,
+                    (false, _) => State::Main,
+                });
                 Ok(())
             }
             Cmd::ParamSet => {
@@ -858,7 +930,10 @@ impl FlightComputer {
                 if !self.craft() {
                     return Err(Reason::WrongVehicle);
                 }
-                let m = c.arg_u8().and_then(State::from_u8).filter(|m| *m >= State::Detumble).ok_or(invalid)?;
+                let m = c.arg_u8().and_then(State::from_u8).filter(|m| (State::Detumble..=State::Downlink).contains(m)).ok_or(invalid)?;
+                if self.state > State::Downlink {
+                    return Err(Reason::BadState);
+                }
                 let soc = self.s.space.map_or(100, |s| s.soc) as f32;
                 if m > State::Safe && soc < self.p(params::SAFE_SOC) + 5.0 {
                     return Err(Reason::LowBattery);
@@ -866,7 +941,7 @@ impl FlightComputer {
                 self.set_mode(m);
                 Ok(())
             }
-            Cmd::Point | Cmd::Turn | Cmd::Spin | Cmd::Translate | Cmd::Burn | Cmd::EngineCut | Cmd::Undock => {
+            Cmd::Point | Cmd::Turn | Cmd::Spin | Cmd::Translate | Cmd::Burn | Cmd::EngineCut | Cmd::Undock | Cmd::Switch => {
                 if !self.craft() {
                     return Err(Reason::WrongVehicle);
                 }
@@ -876,9 +951,10 @@ impl FlightComputer {
                 let g = guide(c).ok_or(invalid)?;
                 // Apagar o motor vale sempre. Parando o giro da separação, mais nada; em segurança, só apontar.
                 let fine = match g {
-                    Guide::Cut => true,
-                    Guide::Translate(_) | Guide::Burn(_) | Guide::Undock => self.state > State::Safe,
-                    _ => self.state > State::Detumble,
+                    Guide::Cut | Guide::Switch(..) => true,
+                    Guide::Translate(_) | Guide::Burn(_) | Guide::Undock => self.state > State::Safe && self.state <= State::Downlink,
+                    // Na reentrada ainda dá para girar; pendurada no paraquedas ou pousada, não.
+                    _ => self.state > State::Detumble && self.state <= State::Entry,
                 };
                 if !fine {
                     return Err(Reason::BadState);
@@ -1031,7 +1107,7 @@ impl FlightComputer {
         }
         self.pending.retain(|(_, left, _)| *left > 0);
 
-        let nav_ms = if self.craft() { 1000 } else { (1000.0 / self.p(params::NAV_HZ)) as u32 };
+        let nav_ms = if self.craft() { if matches!(self.state, State::Entry | State::Drogues | State::Mains) { 200 } else { 1000 } } else { (1000.0 / self.p(params::NAV_HZ)) as u32 };
         if due(&mut self.next_nav, t, nav_ms) {
             let n = self.nav();
             self.send(tx, id::NAV, &n.encode());
@@ -1066,6 +1142,14 @@ impl FlightComputer {
                 self.send(tx, id::TARGET, &Target { t_ms: t, ..a }.encode());
             }
         }
+        if self.craft() && (self.s.entry.is_some() || self.s.lander.is_some()) && due(&mut self.next_entry, t, 200) {
+            if let Some(e) = self.s.entry {
+                self.send(tx, id::ENTRY, &Entry { t_ms: t, ..e }.encode());
+            }
+            if let Some(l) = self.s.lander {
+                self.send(tx, id::LANDER, &Lander { t_ms: t, ..l }.encode());
+            }
+        }
         if let Some(i) = self.param_next
             && due(&mut self.next_param, t, 40)
         {
@@ -1087,6 +1171,7 @@ fn guide(c: &Command) -> Option<Guide> {
         Cmd::Burn => Guide::Burn(c.arg_f32().filter(|v| *v > 0.0 && *v <= 20_000.0)?),
         Cmd::EngineCut => Guide::Cut,
         Cmd::Undock => Guide::Undock,
+        Cmd::Switch => c.arg_switch().map(|(e, v)| Guide::Switch(e, v))?,
         _ => return None,
     })
 }

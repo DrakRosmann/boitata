@@ -6,7 +6,7 @@
 use boitata_bridge::mission::Status;
 use boitata_bridge::scenario::{self, Scenario};
 use boitata_bridge::simctl::{pack, Joiner, SimCommand, TC_SIM};
-use boitata_bridge::simulator::{Board, Config, Fail, Sim};
+use boitata_bridge::simulator::{Board, Config, Fail, Sim, Start};
 use boitata_bridge::{exit_when_stdin_closes, now_ms, planner::Site, profile::*, transport::Transport, Rng};
 use boitata_core::auth::key_from_phrase;
 use boitata_core::fc::TxQueue;
@@ -114,13 +114,14 @@ impl Rig {
             (site, wind, rail) = (s.site, s.wind, s.rail);
             fail.extend(&s.fails);
             if s.surprise {
-                let list = Fail::of(&profile);
+                // Na acoplagem, só o que atrapalha a pilotagem.
+                let list = if s.from == Start::Near { vec![Fail::Thruster, Fail::Sensor, Fail::Camera] } else { Fail::of(&profile) };
                 fail = vec![list[(seed.uniform() * list.len() as f64) as usize]];
             }
         }
         let key = key_from_phrase(&args.key);
         let start = std::time::Instant::now();
-        let config = Config { site, wind, rail, fail: vec![], no_pad_box: args.no_pad_box, release_after: args.release_after, loss: args.loss, seed: args.seed, in_orbit: args.in_orbit && scenario.is_none(), dock: scenario.as_ref().is_some_and(|s| s.dock), date: args.date };
+        let config = Config { site, wind, rail, fail: vec![], no_pad_box: args.no_pad_box, release_after: args.release_after, loss: args.loss, seed: args.seed, in_orbit: args.in_orbit && scenario.is_none(), from: scenario.as_ref().map_or(Start::Normal, |s| s.from), date: args.date };
         let mut sim = Sim::new(config, profile.clone())?;
         sim.set_fails(fail);
         if args.one_station {

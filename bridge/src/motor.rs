@@ -149,6 +149,7 @@ pub fn space_engines() -> Vec<Engine> {
         ("Hidrazina 22 N", 22.0, 230.0),
         ("Bipropelente 450 N", 450.0, 320.0),
         ("Bipropelente 4 kN", 4000.0, 318.0),
+        ("Bipropelente regulável 45 kN", 45_000.0, 311.0),
         ("Estágio sólido 65 kN", 65_000.0, 287.0),
         ("Estágio a querosene 25 kN", 25_000.0, 345.0),
         ("Estágio a metano 60 kN", 60_000.0, 365.0),

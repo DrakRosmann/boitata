@@ -1,11 +1,11 @@
 //! Mundo simulado: transforma a física em leituras de sensores para o computador de voo.
 
 use crate::astro;
-use crate::mission::{Mission, Status};
+use crate::mission::{Faults, Mission, Status};
 use crate::physics::*;
 use crate::planner::Site;
 use crate::profile::*;
-use crate::simctl::{MissionState, SimState};
+use crate::simctl::{Camera, MissionState, SimState};
 use crate::{geo, now_ms, orbit, Rng};
 use boitata_core::auth::Key;
 use boitata_core::fc::{FlightComputer, Gps, Outputs, Sensors, TxQueue};
@@ -41,6 +41,12 @@ pub enum Fail {
     SecondStage,
     /// Nave: a próxima queima grande para no meio.
     Burn,
+    /// Perto da estação: um propulsor emperra aberto.
+    Thruster,
+    /// O sensor de aproximação mede torto.
+    Sensor,
+    /// A câmera do porto apaga.
+    Camera,
 }
 
 impl Fail {
@@ -50,10 +56,26 @@ impl Fail {
         match p.kind {
             Kind::Rocket => vec![Ignition, Drogue, Main, Baro, Gps, Continuity, Radio, Reset],
             Kind::Probe => vec![Baro, Gps, Radio, Reset],
+            Kind::Spacecraft if p.space.capsule.is_some() => vec![Ignition, Continuity, Radio, Engine, SecondStage, Burn, Thruster, Sensor, Camera, Drogue, Main],
+            Kind::Spacecraft if p.space.stages.first().is_some_and(|s| s.engine.thrust_n > 20_000.0) => vec![],
             Kind::Spacecraft if p.space.launcher.is_some() => vec![Ignition, Continuity, Radio, Engine, SecondStage, Burn],
             Kind::Spacecraft => vec![Burn],
         }
     }
+}
+
+/// De onde a nave começa.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub enum Start {
+    /// Da rampa, ou em órbita se não houver lançador.
+    #[default]
+    Normal,
+    /// Em órbita, a poucos metros de uma estação, para acoplar à mão.
+    Near,
+    /// Presa na estação, na hora de voltar.
+    Docked,
+    /// A 15 km do chão da Lua, descendo com motor.
+    Moon,
 }
 
 pub struct Config {
@@ -71,8 +93,7 @@ pub struct Config {
     pub seed: u64,
     /// Nave com lançador: já começa em órbita, sem a subida.
     pub in_orbit: bool,
-    /// Já em órbita e a poucos metros de uma estação, para acoplar à mão.
-    pub dock: bool,
+    pub from: Start,
     /// Hora em que o mundo simulado começa, ms Unix (`None` = agora).
     pub date: Option<f64>,
 }
@@ -189,19 +210,31 @@ impl Sim {
             }
             Kind::Probe => World::Balloon(Balloon3 { pos: [0.0; 3], vel: [0.0; 3], up: true, flying: false, landed: false, burst_alt: p.balloon.burst_alt }),
             Kind::Spacecraft => {
-                let (m, orbit) = match p.space.launcher.as_ref().filter(|_| !a.in_orbit && !a.dock) {
+                let (mut m, orbit) = match p.space.launcher.as_ref().filter(|_| !a.in_orbit && a.from == Start::Normal) {
                     Some(l) => (Mission::launch(&p.space, l, site, start + 600_000.0), None),
                     None => {
                         // Órbita que passa quase em cima da estação daqui a uns 5 min, para começar em visada.
-                        let o = orbit::parking_over(&p.space.parking, (site.lat, site.lon), start as u64);
+                        let mut parking = p.space.parking;
+                        if a.from != Start::Normal {
+                            // À altura da estação.
+                            (parking.perigee_km, parking.apogee_km) = (p.space.capture.pe, p.space.capture.pe);
+                        }
+                        let o = orbit::parking_over(&parking, (site.lat, site.lon), start as u64);
                         let (l1, l2) = orbit::tle_from_orbit(&o);
                         let (r, v) = orbit::Sat::from_tle("Simulada", &l1, &l2).ok().and_then(|s| s.teme(start)).ok_or_else(|| anyhow::anyhow!("órbita inicial impossível"))?;
                         let s = astro::State { r, v };
-                        (if a.dock { Mission::approach(&p.space, s, start) } else { Mission::orbiting(&p.space, s, start) }, Some(o).filter(|_| !a.dock))
+                        match a.from {
+                            Start::Normal => (Mission::orbiting(&p.space, s, start), Some(o)),
+                            Start::Near => (Mission::approach(&p.space, s, start), None),
+                            Start::Docked => (Mission::docked(&p.space, s, start), None),
+                            Start::Moon => (Mission::landing(&p.space, start), None),
+                        }
                     }
                 };
                 let network = orbit.is_none();
-                World::Space(Box::new(Craft { m, network, body: Body::new([0.0, 0.0, 1.0]), look: -90.0, soc: 78.0, wheels: [0.0; 3], stored: 48_000.0, sent: 0.0, mode: if a.dock { State::Nominal } else { State::Detumble }, orbit }))
+                m.recovery(p.recovery);
+                m.wind = wind.clone();
+                World::Space(Box::new(Craft { m, network, body: Body::new([0.0, 0.0, 1.0]), look: -90.0, soc: 78.0, wheels: [0.0; 3], stored: 48_000.0, sent: 0.0, mode: if a.from == Start::Normal { State::Detumble } else { State::Nominal }, orbit }))
             }
         };
         Ok(Sim { rng: Rng::new(a.seed), batt: 8.3, a, p, site, wind, world, t: 0.0, armed_at: None, fire_at: None, opened: [false; 2], gps_next: 0.0, gust: 0.0, start, last: Outputs::default(), state: State::Boot })
@@ -249,7 +282,10 @@ impl Sim {
         {
             if c.mode != fc.state {
                 c.mode = fc.state;
-                c.m.set_mode(fc.state);
+                // Da atmosfera em diante o modo é consequência do voo, e não manda na atitude.
+                if fc.state <= State::Downlink {
+                    c.m.set_mode(fc.state);
+                }
             }
             if let Some(g) = out.guide {
                 c.m.guide(g);
@@ -288,9 +324,15 @@ impl Sim {
         self.batt -= dt * 2e-5;
         let n = |r: &mut Rng, s: f64| r.gauss() * s;
         let mut s = Sensors { t_ms: clock32(t), batt_v: (self.batt + n(&mut self.rng, 0.01)) as f32, batt_a: 0.18, ready: [!self.opened[0], !self.opened[1]], opened: self.opened, ..Default::default() };
+        // Só tem paraquedas quem está dentro de uma cápsula com eles.
+        if self.p.kind == Kind::Spacecraft && !self.p.space.capsule.is_some_and(|_| self.mission().is_some_and(|m| m.reentry.is_some())) {
+            s.ready = [false; 2];
+        }
+        let many = self.p.kind == Kind::Spacecraft;
         // A chave de confirmação e o paraquedas vêm depois do pulso.
         for (ch, f) in [(0, Fail::Drogue), (1, Fail::Main)] {
-            if self.last.deploy[ch] && !self.fails(f) {
+            // Dos principais da cápsula só um falha: os outros abrem.
+            if self.last.deploy[ch] && (!self.fails(f) || (many && ch == 1)) {
                 self.opened[ch] = true;
             }
         }
@@ -368,6 +410,10 @@ impl Sim {
                     a.engine_out = self.a.fail.contains(&Fail::Engine);
                     a.no_second = self.a.fail.contains(&Fail::SecondStage);
                 }
+                if let Some(r) = &mut c.m.reentry {
+                    r.cmd = self.opened;
+                    r.stuck = [self.a.fail.contains(&Fail::Drogue), self.a.fail.contains(&Fail::Main)];
+                }
                 // A missão anda quanto dá: para na hora de cada queima.
                 let used = c.m.step(dt);
                 self.t += used - dt;
@@ -386,7 +432,7 @@ impl Sim {
                 let (r, v) = orbit::ecef(st.r, st.v, ms);
                 let (lat, lon, alt) = orbit::geodetic(r);
                 if t >= self.gps_next || t < self.gps_next - 2.0 {
-                    self.gps_next = t + if c.m.separated() { 1.0 } else { 0.2 };
+                    self.gps_next = t + if c.m.separated() && c.m.reentry.is_none() { 1.0 } else { 0.2 };
                     let (sa, ca) = lat.to_radians().sin_cos();
                     let (so, co) = lon.to_radians().sin_cos();
                     let vel = |d: V3| (dot(v, d) * 1000.0) as f32;
@@ -444,11 +490,24 @@ impl Sim {
                 let ([qw, qx, qy, qz], [gw, gx, gy, gz]) = (g.q.pack(), g.goal.pack());
                 let [rate_x, rate_y, rate_z] = [0, 1, 2].map(|i| ((g.rate[i].to_degrees() + noise[i]) * 1000.0) as i16);
                 s.attitude = Some(Attitude { t_ms: 0, mode: g.mode as u8, qw, qx, qy, qz, gw, gx, gy, gz, rate_x, rate_y, rate_z, jets: g.jets });
-                s.target = c.m.station.as_ref().map(|st| {
-                    let (v, [pw, px, py, pz]) = (st.view(&c.m.s, g), st.port().0.pack());
+                // O sensor de aproximação só alcança uns quilômetros.
+                s.target = c.m.station.as_ref().zip(c.m.measured()).filter(|_| c.m.close()).map(|(st, v)| {
+                    let [pw, px, py, pz] = st.port().0.pack();
                     let ([x, y, z], [vx, vy, vz]) = (v.pos.map(|p| p as f32), v.vel.map(|p| p as f32));
                     Target { t_ms: 0, state: st.state as u8, x, y, z, vx, vy, vz, pw, px, py, pz }
                 });
+                if let Some(r) = &c.m.reentry {
+                    s.acc = Some(g.q.inv().out(r.felt).map(|v| (v + self.rng.gauss() * 0.05) as f32));
+                    s.pressure = Some((air(alt * 1000.0).p + self.rng.gauss() * 3.0) as f32);
+                    s.entry = Some(msg::Entry { t_ms: 0, acc: norm(r.felt) as f32, flux: r.flux as f32, shield_c: r.shield as i16, mains: r.mains(), fitted: r.c.mains });
+                }
+                if let (Some(l), Some(h)) = (&c.m.lander, c.m.local()) {
+                    let [pw, px, py, pz] = l.frame().pack();
+                    s.lander = Some(msg::Lander {
+                        t_ms: 0, contact: l.contact as u8, h: h.h as f32, x: -h.x as f32, y: -h.y as f32, vx: h.v[0] as f32, vy: h.v[1] as f32, vz: h.v[2] as f32,
+                        wx: l.want[0] as f32, wy: l.want[1] as f32, wz: l.want[2] as f32, throttle: (l.throttle * 100.0) as u8, pw, px, py, pz,
+                    });
+                }
                 if c.m.burning() || g.jets >> 6 != 0 {
                     // Mudou de órbita: os elementos da partida já não valem.
                     c.orbit = None;
@@ -492,6 +551,10 @@ impl Sim {
     pub fn set_wind(&mut self, from: f64, speed: f64) {
         self.a.wind = (from.rem_euclid(360.0), speed.clamp(0.0, 40.0));
         self.wind = layers(self.a.wind);
+        let wind = self.wind.clone();
+        if let Some(m) = self.mission_mut() {
+            m.wind = wind;
+        }
         if let World::Rocket(f, _) = &mut self.world {
             f.wind = self.wind.clone();
         }
@@ -499,8 +562,10 @@ impl Sim {
     pub fn set_fails(&mut self, f: Vec<Fail>) {
         self.a.fail = f;
         let on = self.fails(Fail::Burn);
+        let faults = Faults { jet: self.fails(Fail::Thruster), sensor: self.fails(Fail::Sensor), camera: self.fails(Fail::Camera) };
         if let Some(m) = self.mission_mut() {
             m.cutoff = on;
+            m.faults = faults;
         }
     }
     pub fn set_network(&mut self, on: bool) {
@@ -532,7 +597,11 @@ impl Sim {
                 Status::Done => "done",
                 Status::Failed => "failed",
             };
-            Some(MissionState { status: status.into(), autopilot: m.auto, network: c.network, contact: self.contact(), burning: m.burning(), window: m.window, from: m.from, next: m.next(), dv: m.craft.dv(), rev: m.rev, plan })
+            Some(MissionState { status: status.into(), autopilot: m.auto, network: c.network, contact: self.contact(), burning: m.burning(), window: m.window, from: m.from, next: m.next(), dv: m.craft.dv(), rev: m.rev, plan,
+                phase: m.phase().into(), station: m.station.as_ref().map(|s| s.s),
+                camera: m.station.as_ref().filter(|_| m.close()).map(|s| Camera { on: !m.faults.camera, pos: s.view(&m.s, &m.gnc).pos }),
+                closed: m.closed, reserve: m.reserve, zone: m.zone().map(|z| crate::entry::ZONES[z].0.into()), brake: m.brake(), score: m.score.clone(),
+            })
         } else {
             None
         };
@@ -546,7 +615,8 @@ impl Sim {
                 let climbing = c.m.ascent.as_ref().map(|a| a.t);
                 match climbing {
                     Some(t) => !(self.fails(Fail::Radio) && (20.0..140.0).contains(&t)),
-                    None => !c.m.hidden() && (c.network || c.look > 0.0),
+                    // O ar em brasa em volta da cápsula só deixa passar o rádio por cima, pelos satélites.
+                    None => !c.m.hidden() && (c.network || (c.look > 0.0 && c.m.reentry.as_ref().is_none_or(|r| r.flux < 120.0))),
                 }
             }
             World::Rocket(f, _) => !(self.fails(Fail::Radio) && f.off_rail && f.vel[2] > 0.0),
@@ -587,6 +657,9 @@ pub fn flight_computer(p: &Profile, key: Key, session: u32) -> FlightComputer {
 
 /// Parâmetros de bordo que saem do perfil do veículo.
 pub fn onboard_params(p: &Profile) -> Vec<(&'static str, f32)> {
+    if p.space.capsule.is_some() && p.kind == Kind::Spacecraft {
+        return vec![("MAIN_ALT", p.recovery.main_alt as f32), ("DROGUE_ALT", p.recovery.drogue_alt as f32)];
+    }
     if p.kind != Kind::Rocket {
         return vec![];
     }

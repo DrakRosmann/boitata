@@ -7,12 +7,16 @@
 use crate::adcs::{Adcs, Around, Quat};
 use crate::ascent::{self, Ascent, Launcher, Target};
 use crate::astro::{self, aim, dominant, elements, from_node, frame, periapsis, position, propagate, relative, to_node, unit, Body, State, DAY};
-use crate::dock::Station;
-use crate::physics::{add, dot, norm, scale, sub, G0, V3};
+use crate::dock::{Station, View};
+use crate::entry::{self, End, Reentry, Spot};
+use crate::geo;
+use crate::lander::{Lander, Local};
+use crate::physics::{add, cross, dot, norm, scale, sub, WindLayer, G0, V3};
 use crate::planner::Site;
-use crate::profile::{self, Mission as Goal, Space, SpaceStage};
+use crate::profile::{self, Capsule, Mission as Goal, Recovery, Space, SpaceStage};
+use crate::score::{score, Score};
 use boitata_core::fc::Guide;
-use boitata_core::msg::{Docking, Pointing, State as Mode};
+use boitata_core::msg::{Contact, Docking, Equipment, Pointing, State as Mode};
 use std::sync::mpsc::{channel, Receiver};
 
 const GEO: f64 = 35_786.0;
@@ -61,6 +65,10 @@ impl Craft {
             }
         }
         dv
+    }
+    /// Larga todos os estágios: sobra a cápsula.
+    fn shed(&mut self) {
+        self.stage = self.stages.len();
     }
     /// Solta o estágio atual, se houver outro.
     fn drop_stage(&mut self) -> bool {
@@ -242,11 +250,20 @@ struct Brain {
     trims: u32,
     /// Já passou pelo destino.
     passed: bool,
+    /// A estação, na hora da decisão, e a cápsula para voltar.
+    station: Option<State>,
+    capsule: Option<Capsule>,
+    rec: Recovery,
+    /// Já esteve na estação: agora é voltar.
+    home: bool,
+    /// Área de pouso escolhida, e a queima que leva até lá: hora do meio e m/s.
+    zone: Option<usize>,
+    brake: Option<(f64, f64)>,
 }
 
 impl Brain {
     fn new(s: &Space) -> Brain {
-        Brain { goal: s.mission, parking: s.parking, capture: s.capture, window: None, arrive: None, fixes: 0, quiet: 0.0, trims: 0, passed: false }
+        Brain { goal: s.mission, parking: s.parking, capture: s.capture, window: None, arrive: None, fixes: 0, quiet: 0.0, trims: 0, passed: false, station: None, capsule: s.capsule, rec: Recovery { main_alt: 1800.0, drogue_alt: 5500.0, drogue_delay: 0.0 }, home: false, zone: None, brake: None }
     }
 
     fn burn(&self, s: &State, now: f64, t: f64, dv: V3, craft: &Craft) -> Decision {
@@ -262,6 +279,12 @@ impl Brain {
     }
 
     fn decide(&mut self, s: &State, now: f64, craft: &Craft) -> Decision {
+        if self.home && let Some(c) = self.capsule {
+            return self.back(s, now, craft, &c);
+        }
+        if let Some(st) = self.station {
+            return self.meet(s, now, craft, &st);
+        }
         let Some(body) = self.goal.body() else {
             return if self.goal == Goal::Geo { self.geo(s, now, craft) } else { Decision::done(elements(s, Body::Earth).pe > 120.0) };
         };
@@ -274,6 +297,99 @@ impl Brain {
             Some(arrive) if here != Body::Earth || e.e >= 1.0 || e.ap > 150_000.0 => self.cruise(s, now, craft, body, arrive),
             _ => self.depart(s, now, craft, body),
         }
+    }
+
+    /// Para casa: espera a passagem que leva a uma área de pouso e freia.
+    fn back(&mut self, s: &State, now: f64, craft: &Craft, c: &Capsule) -> Decision {
+        if elements(s, Body::Earth).pe < 85.0 {
+            if self.zone.is_none() {
+                self.zone = entry::predict(c, &self.rec, craft.payload, s, now, entry::NOMINAL).map(|p| nearest(Spot { lat: p.lat, lon: p.lon }).0);
+            }
+            return Decision::default();
+        }
+        let Some(r) = entry::plan(c, &self.rec, craft.payload, s, now) else { return Decision::done(false) };
+        (self.zone, self.brake) = (Some(r.zone), Some((r.t, norm(r.dv) * 1000.0)));
+        self.burn(s, now, r.t, r.dv, craft)
+    }
+
+    /// Alcança a estação: uma queima que leva até perto dela, correções, e outra que iguala as velocidades.
+    fn meet(&mut self, s: &State, now: f64, craft: &Craft, st: &State) -> Decision {
+        let mu = Body::Earth.mu();
+        let spot = |p: &State| {
+            // Atrás da estação, de onde o porto se vê, e um pouco abaixo.
+            let w = scale(cross(p.r, p.v), 1.0 / dot(p.r, p.r));
+            let out = add(scale(unit(p.v), -1.8), scale(unit(p.r), -0.15));
+            State { r: add(p.r, out), v: add(p.v, cross(w, out)) }
+        };
+        // Velocidade que leva de `p` ao ponto de chegada, com o achatamento da Terra na conta.
+        let reach = |p: &State, t1: f64, t2: f64, to: &State| {
+            let (mut mark, mut v) = (to.r, None);
+            for _ in 0..5 {
+                v = Some(astro::lambert(p.r, mark, (t2 - t1) / 1000.0, mu, cross(p.r, p.v))?.0);
+                let got = astro::advance(&State { r: p.r, v: v? }, t1, t2);
+                mark = add(mark, sub(to.r, got.r));
+            }
+            v.map(|v| sub(v, p.v))
+        };
+        let finish = |s: &State, now: f64, t2: f64| {
+            let p = astro::advance(s, now, t2);
+            (sub(spot(&astro::advance(st, now, t2)).v, p.v), p)
+        };
+        if let Some(t2) = self.arrive {
+            let left = (t2 - now) / 1000.0;
+            if left < 60.0 {
+                self.arrive = None;
+                return Decision::wait(now + 20_000.0);
+            }
+            let t1 = now + 90_000.0;
+            let p = astro::advance(s, now, t1);
+            if left > 500.0
+                && self.fixes < 8
+                && let Some(dv) = reach(&p, t1, t2, &spot(&astro::advance(st, now, t2))).filter(|d| (1e-4..0.06).contains(&norm(*d)))
+            {
+                self.fixes += 1;
+                let mut d = self.burn(s, now, t1, dv, craft);
+                let (dv, p) = finish(&State { r: p.r, v: add(p.v, dv) }, t1, t2);
+                d.nodes.push(Node { t: t2, dv: to_node(dv, &p) });
+                return d;
+            }
+            if left > 1500.0 {
+                let (dv, p) = finish(s, now, t2);
+                return Decision { nodes: vec![Node { t: t2, dv: to_node(dv, &p) }], ..Decision::wait(t2 - 1_100_000.0) };
+            }
+            return self.burn(s, now, t2, finish(s, now, t2).0, craft);
+        }
+        let end = now + 16.0 * HOUR;
+        let (mine, its) = (propagate(s, now, end, None, |_| false), propagate(st, now, end, None, |_| false));
+        let mut best: Option<(f64, f64, f64)> = None;
+        let mut t1 = now + 8.0 * 60_000.0;
+        while t1 < end - 1.5 * HOUR {
+            let p = astro::at(&mine, t1).state();
+            for tof in (1500..=4200).step_by(300) {
+                let t2 = t1 + tof as f64 * 1000.0;
+                let to = spot(&astro::at(&its, t2).state());
+                let Some((v1, v2)) = astro::lambert(p.r, to.r, tof as f64, mu, cross(p.r, p.v)) else { continue };
+                if elements(&State { r: p.r, v: v1 }, Body::Earth).pe < 160.0 {
+                    continue;
+                }
+                let cost = norm(sub(v1, p.v)) + norm(sub(to.v, v2)) + (t1 - now) / HOUR * 8e-4;
+                if best.is_none_or(|b| cost < b.0) {
+                    best = Some((cost, t1, t2));
+                }
+            }
+            t1 += 60_000.0;
+        }
+        let Some((_, t1, t2)) = best else { return Decision::done(false) };
+        let p = astro::at(&mine, t1).state();
+        let Some(dv) = reach(&p, t1, t2, &spot(&astro::at(&its, t2).state())) else { return Decision::wait(now + 600_000.0) };
+        if norm(dv) * 2000.0 > craft.dv() {
+            return Decision::done(false);
+        }
+        (self.arrive, self.fixes) = (Some(t2), 0);
+        let mut d = self.burn(s, now, t1, dv, craft);
+        let (dv, p) = finish(&State { r: p.r, v: add(p.v, dv) }, t1, t2);
+        d.nodes.push(Node { t: t2, dv: to_node(dv, &p) });
+        d
     }
 
     /// Da órbita de estacionamento para fora.
@@ -460,7 +576,32 @@ impl Brain {
     }
 }
 
+/// Área de pouso mais perto de um lugar, e a quantos km.
+pub fn nearest(p: Spot) -> (usize, f64) {
+    let d = |z: &(&str, f64, f64)| geo::dist_bearing((p.lat, p.lon), (z.1, z.2)).0 / 1000.0;
+    entry::ZONES.iter().map(d).enumerate().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((0, 0.0))
+}
+
 // ---------- a missão ----------
+
+/// O que quebra durante a pilotagem, para treinar.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Faults {
+    /// Um propulsor do grupo B emperra aberto.
+    pub jet: bool,
+    /// O sensor de aproximação principal mede torto.
+    pub sensor: bool,
+    pub camera: bool,
+}
+
+/// Aceleração do propulsor emperrado, m/s².
+const LEAK: f64 = 0.018;
+/// Grupo de propulsores que a falha usa, como em `Equipment::Thrusters`.
+const BAD_GROUP: u8 = 2;
+/// Tempo na estação antes de voltar, ms.
+const VISIT: f64 = 2.0 * HOUR;
+/// A estação da missão completa passa tantos graus à frente quando a nave entra em órbita.
+const LEAD: f64 = 22.0;
 
 /// O que o simulador mostra ao computador de bordo.
 pub struct Mission {
@@ -485,6 +626,22 @@ pub struct Mission {
     pub station: Option<Station>,
     /// Modo em que estava antes de virar para uma queima.
     before: Option<Pointing>,
+    /// Cápsula na atmosfera, ou nave descendo na Lua.
+    pub reentry: Option<Reentry>,
+    pub lander: Option<Lander>,
+    pub wind: Vec<WindLayer>,
+    pub faults: Faults,
+    /// Grupo de propulsores fechado (0, nenhum) e sensor reserva em uso.
+    pub closed: u8,
+    pub reserve: bool,
+    jammed: f64,
+    /// Depois de acoplar ainda tem a volta.
+    round: bool,
+    visit: f64,
+    pub score: Option<Score>,
+    /// Quando e com quanto propelente começou a aproximação; o piloto automático ajudou no fim?
+    began: Option<(f64, f64)>,
+    helped: bool,
     /// Parando em relação ao porto: refaz a conta a cada passo, porque a nave pode estar girando.
     halting: bool,
     space: Space,
@@ -528,6 +685,11 @@ pub fn schedule(space: &Space, site: Site, from: f64) -> (f64, Target, Option<as
     (t, Target { n: ascent::plane_from(site, inc, t), pe: p.perigee_km, ap: p.apogee_km }, planet)
 }
 
+/// Ângulo entre −π e π.
+fn wrap(a: f64) -> f64 {
+    (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+}
+
 /// Giro com que o lançador larga a nave, rad/s.
 const TUMBLE: V3 = [0.056, -0.037, 0.07];
 /// Com quanto tempo de antecedência a nave vira para a queima, ms.
@@ -560,7 +722,7 @@ impl Mission {
         let craft = Craft::new(space);
         let gnc = tumbling(&s, &craft);
         Mission {
-            gnc, station: None, before: None, halting: false, ascent: None, craft, s, ms, auto: true, status: Status::Cruise, nodes: vec![], origin: (ms, s), rev: 0, thrust: 0.0, nose: unit(s.v), cutoff: false,
+            gnc, station: None, before: None, reentry: None, lander: None, wind: vec![], faults: Faults::default(), closed: 0, reserve: false, jammed: 0.0, round: space.mission == Goal::Station, visit: f64::INFINITY, score: None, began: None, helped: false, halting: false, ascent: None, craft, s, ms, auto: true, status: Status::Cruise, nodes: vec![], origin: (ms, s), rev: 0, thrust: 0.0, nose: unit(s.v), cutoff: false,
             space: space.clone(), brain: Brain::new(space), order: None, burning: None, check: ms + 60_000.0, thinking: None, release: 25.0, sync: false, window: ms, from: ms,
         }
     }
@@ -572,9 +734,81 @@ impl Mission {
         let tilt = [0.26, -0.19, 0.14];
         m.gnc = Adcs::new(st.port().0.then(Quat::turn(tilt)), [0.0; 3], false);
         (m.s, m.station, m.auto, m.origin) = (craft, Some(st), false, (ms, craft));
+        m.round = false;
         let a = m.around();
         m.gnc.point(Pointing::Manual, &a);
         m
+    }
+
+    /// Presa na estação, na hora de voltar para casa.
+    pub fn docked(space: &Space, s: State, ms: f64) -> Mission {
+        let mut m = Mission::orbiting(space, s, ms);
+        m.gnc = Adcs::new(Quat::ONE, [0.0; 3], false);
+        let (st, craft) = Station::docked(s, &mut m.gnc);
+        (m.s, m.station, m.origin) = (craft, Some(st), (ms, craft));
+        (m.brain.home, m.visit, m.gnc.mode) = (true, ms + 45_000.0, Pointing::Dock);
+        // A subida e a aproximação já gastaram.
+        m.craft.stages[0].prop_kg *= 0.7;
+        m
+    }
+
+    /// Começando a descida com motor até a Lua.
+    pub fn landing(space: &Space, ms: f64) -> Mission {
+        let moon = State { r: position(Body::Moon, ms), v: astro::velocity(Body::Moon, ms) };
+        let (l, rel) = Lander::start(unit(sub(position(Body::Sun, ms), moon.r)), unit(scale(moon.r, -1.0)));
+        let s = State { r: add(moon.r, rel.r), v: add(moon.v, rel.v) };
+        let mut m = Mission::orbiting(space, s, ms);
+        m.gnc = Adcs::new(Quat::look(scale(rel.v, -1.0), rel.v), [0.0; 3], false);
+        (m.lander, m.gnc.mode) = (Some(l), Pointing::Land);
+        m
+    }
+
+    pub fn recovery(&mut self, r: Recovery) {
+        self.brain.rec = r;
+    }
+    /// Perto da estação: tudo acontece em metros.
+    pub fn close(&self) -> bool {
+        self.station.as_ref().is_some_and(|st| norm(sub(st.s.r, self.s.r)) < 5.0)
+    }
+    /// Já longe do porto, só se afastando: nada por fazer até sumir de vista.
+    fn leaving(&self) -> bool {
+        self.auto && self.brain.home && self.close() && self.station.as_ref().is_some_and(|st| norm(sub(st.s.r, self.s.r)) > 0.35)
+    }
+    /// Os primeiros quilômetros da aproximação, ainda longe do porto.
+    fn coming(&self) -> bool {
+        self.auto && !self.brain.home && self.burning.is_none() && self.close() && self.station.as_ref().is_some_and(|st| norm(sub(st.s.r, self.s.r)) > 0.35)
+    }
+    fn is_docked(&self) -> bool {
+        self.station.as_ref().is_some_and(|s| s.state == Docking::Docked)
+    }
+    /// O porto como o sensor de aproximação o vê.
+    pub fn measured(&self) -> Option<View> {
+        let mut v = self.station.as_ref()?.view(&self.s, &self.gnc);
+        if self.faults.sensor && !self.reserve {
+            let k = ((160.0 - v.pos[0]) / 100.0).clamp(0.0, 1.0);
+            v.pos = add(v.pos, [0.0, 1.1 * k, -0.7 * k]);
+        }
+        Some(v)
+    }
+    pub fn zone(&self) -> Option<usize> {
+        self.brain.zone
+    }
+    /// Queima de volta que cai na área escolhida: hora do meio e m/s.
+    pub fn brake(&self) -> Option<(f64, f64)> {
+        self.brain.brake.filter(|_| self.brain.home && self.reentry.is_none() && !self.is_docked())
+    }
+    /// Em que parte do voo ela está, para a tela.
+    pub fn phase(&self) -> &'static str {
+        match () {
+            _ if !self.separated() => "climb",
+            _ if self.lander.is_some() => "landing",
+            _ if self.reentry.is_some() => "entry",
+            _ if self.is_docked() => "docked",
+            _ if self.brain.home => "home",
+            _ if self.close() => "approach",
+            _ if self.station.is_some() => "chase",
+            _ => "cruise",
+        }
     }
 
     /// Acendeu. Segurar a contagem não perde a janela: a hora de lançar é esta.
@@ -605,8 +839,16 @@ impl Mission {
         if self.thinking.is_some() {
             return 1.0;
         }
-        // Perto da estação, tudo acontece em metros.
-        if self.station.is_some() {
+        if self.is_docked() {
+            return 3600.0;
+        }
+        if self.leaving() {
+            return 200.0;
+        }
+        if self.coming() {
+            return 60.0;
+        }
+        if self.close() || self.reentry.is_some() || self.lander.is_some() {
             return 20.0;
         }
         match self.status {
@@ -623,8 +865,14 @@ impl Mission {
             Status::Pad => 1.0,
             Status::Climb => 8.0,
             _ if self.burning.is_some_and(|b| b.0.steer == Steer::Nose) => 1.0,
+            _ if self.lander.as_ref().is_some_and(|l| l.contact != Contact::Flying) => 1.0,
             Status::Done | Status::Failed => 60.0,
-            _ if self.station.is_some() => 1.0,
+            _ if self.is_docked() => (self.visit - self.ms) / 3000.0,
+            _ if self.lander.is_some() => if self.body_height() > 3.0 { 10.0 } else { 2.0 },
+            _ if self.reentry.is_some() => 5.0,
+            _ if self.leaving() => 100.0,
+            _ if self.coming() => 40.0,
+            _ if self.close() => if self.auto { 10.0 } else { 1.0 },
             _ => match (&self.burning, self.order) {
                 (Some((o, _)), _) => self.craft.seconds(o.dv).min(7200.0).max(40.0) / 8.0,
                 (None, Some(o)) => ((o.start - self.ms) / 1000.0 / 3.0).max(30.0),
@@ -636,7 +884,10 @@ impl Mission {
 
     /// Segundos até pouco antes do próximo acontecimento.
     pub fn jump(&self) -> f64 {
-        if !self.separated() || self.station.is_some() || self.thinking.is_some() || self.status != Status::Cruise {
+        if self.is_docked() && self.auto && self.visit.is_finite() {
+            return ((self.visit - self.ms) / 1000.0 - 5.0).max(0.0);
+        }
+        if !self.separated() || self.close() || self.reentry.is_some() || self.lander.is_some() || self.thinking.is_some() || self.status != Status::Cruise {
             return 0.0;
         }
         match (&self.burning, self.order) {
@@ -670,8 +921,13 @@ impl Mission {
             self.nodes.clear();
             self.rev += 1;
             self.check = self.ms;
-            if on && self.status != Status::Failed && self.separated() && self.station.as_ref().is_none_or(|s| s.state != Docking::Docked) {
+            let over = self.reentry.as_ref().is_some_and(|r| r.end.is_some()) || self.lander.as_ref().is_some_and(|l| l.contact != Contact::Flying);
+            if on && self.status != Status::Failed && self.separated() && !over {
                 self.status = Status::Cruise;
+                if self.is_docked() {
+                    // Acoplada, o que falta é voltar.
+                    (self.round, self.visit) = (true, self.ms + 20_000.0);
+                }
             }
         }
     }
@@ -696,6 +952,7 @@ impl Mission {
 
     fn think(&mut self) {
         if self.thinking.is_none() {
+            self.brain.station = self.station.as_ref().map(|s| s.s);
             let (mut brain, s, ms, craft) = (self.brain.clone(), self.s, self.ms, self.craft.clone());
             let (tx, rx) = channel();
             let work = move || {
@@ -739,6 +996,10 @@ impl Mission {
                     self.status = Status::Cruise;
                     self.s.v = add(self.s.v, scale(unit(self.s.v), 5e-4));
                     self.gnc = tumbling(&self.s, &self.craft);
+                    if self.space.mission == Goal::Station {
+                        // A hora de lançar foi escolhida para ela passar logo à frente.
+                        self.station = Some(Station::ahead(&self.s, self.space.capture.pe, LEAD));
+                    }
                     self.check = self.ms + 90_000.0;
                     self.origin = (self.ms, self.s);
                     self.rev += 1;
@@ -749,9 +1010,110 @@ impl Mission {
             }
             return dt;
         }
+        if self.lander.is_some() {
+            return self.descend(dt);
+        }
+        if self.reentry.is_some() {
+            return self.fall(dt);
+        }
         let used = self.coast(dt);
         self.steer(used);
         used
+    }
+
+    /// Na atmosfera, e depois nos paraquedas.
+    fn fall(&mut self, dt: f64) -> f64 {
+        let n = (dt / 0.5).ceil().max(1.0) as usize;
+        let h = dt / n as f64;
+        for _ in 0..n {
+            let a = self.around();
+            let Some(r) = &mut self.reentry else { break };
+            if r.hanging() || r.end.is_some() {
+                if self.gnc.mode != Pointing::RadialOut {
+                    self.gnc.point(Pointing::RadialOut, &a);
+                }
+            } else if self.auto {
+                self.helped = true;
+                if self.gnc.mode != Pointing::Entry {
+                    self.gnc.point(Pointing::Entry, &a);
+                }
+                if let Some(z) = self.brain.zone.map(|z| entry::ZONES[z]) {
+                    self.gnc.bank = r.guide(&self.brain.rec, &self.s, self.ms, Spot { lat: z.1, lon: z.2 }, self.gnc.bank, h);
+                }
+            }
+            self.gnc.step(h, &a, false);
+            let flying = r.end.is_none();
+            r.step(&mut self.s, &mut self.ms, self.gnc.q, &self.wind, h);
+            let Some(end) = r.end.filter(|_| flying) else { continue };
+            self.status = Status::Failed;
+            if let End::Water(at, v) = end {
+                let zone = *self.brain.zone.get_or_insert_with(|| nearest(at).0);
+                let (_, la, lo) = entry::ZONES[zone];
+                let miss = geo::dist_bearing((at.lat, at.lon), (la, lo)).0 / 1000.0;
+                self.score = Some(score("splash", self.helped, &[("miss_km", miss, 5.0, 150.0, 50.0), ("max_g", r.max_g, 4.5, 9.0, 25.0), ("water", v, 8.0, 13.0, 25.0)]));
+                if v < 13.0 {
+                    self.status = Status::Done;
+                }
+            }
+            self.rev += 1;
+        }
+        dt
+    }
+
+    /// Descendo na Lua com motor.
+    fn descend(&mut self, dt: f64) -> f64 {
+        let n = (dt / 0.1).ceil().max(1.0) as usize;
+        let h = dt / n as f64;
+        for _ in 0..n {
+            let mut a = self.around();
+            let Some(l) = &mut self.lander else { break };
+            if let Some(rest) = l.rest() {
+                self.ms += h * 1000.0;
+                self.s = State { r: add(position(Body::Moon, self.ms), rest), v: astro::velocity(Body::Moon, self.ms) };
+                (self.thrust, self.gnc.w, self.gnc.rate, self.gnc.jets) = (0.0, [0.0; 3], [0.0; 3], 0);
+                continue;
+            }
+            let here = l.local(&a.rel);
+            let push_for = if self.auto {
+                self.helped = here.h < 300.0;
+                let (want, push) = l.plan(&here);
+                l.want = want;
+                push
+            } else {
+                [0.0; 3]
+            };
+            let (full, mass) = (if self.craft.has_rcs() { self.craft.thrust() } else { 0.0 }, self.craft.mass());
+            a.land = Some(l.steer(&here, push_for, self.gnc.nose(), full.max(1.0) / mass));
+            if self.gnc.mode != Pointing::Land {
+                self.gnc.point(Pointing::Land, &a);
+            }
+            self.gnc.step(h, &a, false);
+            self.nose = self.gnc.nose();
+            self.thrust = full * l.throttle;
+            self.s = push(&self.s, self.ms, h, scale(self.nose, self.thrust / mass));
+            self.ms += h * 1000.0;
+            if let Some(st) = self.craft.stages.get_mut(self.craft.stage) {
+                st.prop_kg = (st.prop_kg - self.thrust / (st.engine.isp_s * G0) * h).max(0.0);
+            }
+            let rel = relative(&self.s, Body::Moon, self.ms);
+            let here = l.local(&rel);
+            l.touch(&here, self.nose, &rel);
+            if l.contact != Contact::Flying {
+                let [sink, slide, _, miss] = l.touch;
+                let full: f64 = self.space.stages.iter().map(|s| s.prop_kg).sum();
+                self.status = if l.contact == Contact::Down { Status::Done } else { Status::Failed };
+                if l.contact == Contact::Down {
+                    self.score = Some(score("moon", self.helped, &[("miss_m", miss, 5.0, 250.0, 35.0), ("sink", sink, 0.9, 3.0, 20.0), ("slide", slide, 0.3, 1.5, 20.0), ("left", self.craft.prop() / full * 100.0, 8.0, 0.0, 25.0)]));
+                }
+                self.rev += 1;
+            }
+        }
+        dt
+    }
+
+    /// O pouso visto dos eixos do lugar.
+    pub fn local(&self) -> Option<Local> {
+        self.lander.as_ref().map(|l| l.local(&relative(&self.s, Body::Moon, self.ms)))
     }
 
     /// O que há em volta da nave agora.
@@ -762,7 +1124,7 @@ impl Mission {
             (None, Some(Order { steer: Steer::Fixed(dv), .. })) => Some(unit(dv)),
             _ => None,
         };
-        Around { rel: relative(&self.s, self.body(), self.ms), sun: dir(Body::Sun), earth: dir(Body::Earth), burn, port: self.station.as_ref().map(|s| s.port().0) }
+        Around { rel: relative(&self.s, self.body(), self.ms), sun: dir(Body::Sun), earth: dir(Body::Earth), burn, port: self.station.as_ref().map(|s| s.port().0), air: if self.body() == Body::Earth { entry::airspeed(&self.s) } else { relative(&self.s, self.body(), self.ms).v }, land: None }
     }
 
     /// Atitude, propulsores pequenos e contato com a estação, depois que a nave andou `dt` segundos.
@@ -783,15 +1145,28 @@ impl Mission {
         } else if !soon && let Some(m) = self.before.take() {
             self.gnc.point(m, &a);
         }
-        if let Some(st) = &self.station {
+        let close = self.close();
+        // Livre para o piloto de aproximação: nenhuma queima marcada.
+        let hands_off = self.auto && close && self.order.is_none() && self.burning.is_none();
+        if close && !self.brain.home && self.began.is_none() && self.order.is_none() && self.burning.is_none() {
+            self.began = Some((self.ms, self.craft.prop()));
+        }
+        let seen = self.measured();
+        if let (Some(st), Some(seen)) = (&mut self.station, seen) {
             if st.state == Docking::Docked {
                 (self.gnc.push, self.gnc.mode) = ([0.0; 3], Pointing::Dock);
-            } else if self.auto && st.state != Docking::Crashed {
+                if self.auto && self.round && self.ms >= self.visit && st.undock(&mut self.s) {
+                    (self.status, self.check) = (Status::Cruise, self.ms);
+                }
+            } else if hands_off && st.state != Docking::Crashed {
                 if self.gnc.mode != Pointing::Dock {
                     self.gnc.point(Pointing::Dock, &a);
                 }
+                self.helped |= seen.pos[0] < 100.0;
+                // Encostou onde não devia: desconfia do sensor.
+                self.reserve |= st.state == Docking::Bounced && self.faults.sensor;
                 if self.gnc.push == [0.0; 3] {
-                    self.gnc.push = st.guide(&self.s, &self.gnc);
+                    self.gnc.push = if self.brain.home { st.leave(&seen, &self.gnc) } else { st.guide(&seen, &self.gnc) };
                 }
             } else if self.halting {
                 self.gnc.push = st.halt(&self.s, &self.gnc);
@@ -800,25 +1175,79 @@ impl Mission {
                 }
             }
         }
+        self.gnc.power = if self.closed == 0 { 1.0 } else { 0.5 };
         let pushing = self.gnc.push != [0.0; 3];
         let moved = self.gnc.step(dt, &a, self.craft.has_rcs());
         self.s.v = add(self.s.v, scale(moved.dv, 1e-3));
         // Uma nave pequena gira com rodas; numa grande, o braço é de uns 2 m.
         self.craft.sip(norm(moved.dv) + if self.gnc.wheels { 0.0 } else { moved.spent * 0.55 });
+        if self.faults.jet && close && !self.is_docked() && dt <= 5.0 {
+            self.jammed += dt;
+            if self.auto && self.jammed > 25.0 {
+                self.closed = BAD_GROUP;
+            }
+            if self.jammed > 8.0 && self.closed != BAD_GROUP {
+                self.s.v = add(self.s.v, scale(self.gnc.q.out([0.0, LEAK * dt, 0.0]), 1e-3));
+                self.gnc.w[2] += 0.0012 * dt;
+                self.gnc.jets |= 1 << 8;
+                self.craft.sip(LEAK * dt);
+            }
+        }
         if let Some(st) = &mut self.station {
             let was = st.state;
             st.touch(&mut self.s, &mut self.gnc, dt);
             if st.state != was {
                 match st.state {
-                    Docking::Docked => self.status = Status::Done,
+                    Docking::Docked => {
+                        self.brain.home = true;
+                        self.visit = self.ms + VISIT;
+                        self.status = if self.round { Status::Cruise } else { Status::Done };
+                        let [off, closing, drift, tilt, roll] = st.contact;
+                        let (t0, prop) = self.began.take().unwrap_or((self.ms, self.craft.prop()));
+                        let list = [
+                            ("off", off * 100.0, 1.5, 10.0, 20.0), ("closing", closing * 100.0, 8.5, 15.0, 10.0), ("drift", drift * 100.0, 0.8, 4.0, 10.0),
+                            ("tilt", tilt.max(roll), 0.4, 4.0, 15.0), ("hits", st.hits as f64, 0.0, 2.0, 15.0), ("minutes", (self.ms - t0) / 60_000.0, 12.0, 40.0, 15.0), ("spent", prop - self.craft.prop(), 25.0, 120.0, 15.0),
+                        ];
+                        self.score = Some(score("dock", self.helped, &list));
+                        self.helped = false;
+                    }
                     Docking::Crashed => self.status = Status::Failed,
                     _ => {}
                 }
             }
         }
-        if pushing && self.gnc.push == [0.0; 3] && self.station.is_none() {
+        if self.station.is_some() && self.brain.home && !self.close() {
+            // Ficou para trás.
+            self.station = None;
+            self.gnc.point(Pointing::Prograde, &a);
+            (self.check, self.helped) = (self.ms, false);
+        }
+        if self.brain.home && !self.auto && self.station.is_none() && self.brain.zone.is_none() && self.space.capsule.is_some() {
+            self.advise();
+        }
+        if pushing && self.gnc.push == [0.0; 3] && !close {
             // Mudou de órbita: o plano parte daqui.
             self.replan();
+        }
+    }
+
+    /// Na mão de alguém: calcula onde dá para pousar e quando frear, e só informa.
+    fn advise(&mut self) {
+        if self.thinking.is_none() {
+            let (mut brain, s, ms, craft) = (self.brain.clone(), self.s, self.ms, self.craft.clone());
+            let (tx, rx) = channel();
+            let work = move || {
+                if let Some(c) = brain.capsule {
+                    brain.back(&s, ms, &craft, &c);
+                }
+                let _ = tx.send((brain, Decision::default()));
+            };
+            if self.sync { work() } else { drop(std::thread::spawn(work)) }
+            self.thinking = Some(rx);
+        }
+        if let Some((brain, _)) = self.thinking.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            (self.thinking, self.brain) = (None, brain);
+            self.rev += 1;
         }
     }
 
@@ -851,6 +1280,39 @@ impl Mission {
         if !self.separated() || self.status == Status::Failed {
             return;
         }
+        if let Guide::Switch(e, v) = g {
+            match e {
+                Equipment::Thrusters => self.closed = v,
+                Equipment::Sensor => self.reserve = v == 1,
+            }
+            return;
+        }
+        if let Some(l) = &mut self.lander {
+            // Os manches mudam a velocidade pedida; zerado, é para parar no ar.
+            if let Guide::Translate(v) = g {
+                let [up, right, fwd] = v.map(f64::from);
+                let was = l.want;
+                self.set_auto(false);
+                if let Some(l) = &mut self.lander {
+                    l.want = if v == [0.0; 3] { [0.0; 3] } else { add(was, [fwd, right, up]) };
+                }
+            }
+            return;
+        }
+        if self.reentry.is_some() {
+            if !matches!(g, Guide::Cut) {
+                self.set_auto(false);
+            }
+            match g {
+                Guide::Turn { axis: 0, deg } => self.gnc.bank = wrap(self.gnc.bank - (deg as f64).to_radians()),
+                Guide::Point(p) => {
+                    let a = self.around();
+                    self.gnc.point(p, &a);
+                }
+                _ => {}
+            }
+            return;
+        }
         let a = self.around();
         let docked = self.station.as_ref().is_some_and(|s| s.state == Docking::Docked);
         if !matches!(g, Guide::Point(_) | Guide::Turn { .. } | Guide::Spin { .. }) {
@@ -858,7 +1320,7 @@ impl Mission {
         }
         // Com as mãos no comando, o piloto automático sai. Longe da estação, só olhar para outro lado não o atrapalha;
         // perto dela, só olhar para o porto, que é o que ele já faz.
-        if self.station.is_some() && g != Guide::Point(Pointing::Dock) || matches!(g, Guide::Translate(_) | Guide::Burn(_)) {
+        if self.close() && g != Guide::Point(Pointing::Dock) || matches!(g, Guide::Translate(_) | Guide::Burn(_)) {
             self.set_auto(false);
         }
         match g {
@@ -866,7 +1328,7 @@ impl Mission {
                 if let Some(s) = &mut self.station
                     && s.undock(&mut self.s)
                 {
-                    self.status = Status::Cruise;
+                    (self.status, self.check) = (Status::Cruise, self.ms);
                     self.gnc.point(Pointing::Dock, &a);
                 }
             }
@@ -877,6 +1339,7 @@ impl Mission {
                 }
             }
             _ if docked => {}
+            Guide::Switch(..) => {}
             Guide::Point(p) => {
                 self.before = None;
                 self.gnc.point(p, &a);
@@ -884,7 +1347,7 @@ impl Mission {
             Guide::Turn { axis, deg } => self.gnc.turn(axis, deg as f64, &a),
             Guide::Spin { axis, deg_s } => self.gnc.spin(axis, deg_s as f64, &a),
             // Zerado, é para parar: esquece o que faltava empurrar e, perto da estação, anula a velocidade até o porto.
-            Guide::Translate([0.0, 0.0, 0.0]) => (self.gnc.push, self.halting) = ([0.0; 3], self.station.is_some()),
+            Guide::Translate([0.0, 0.0, 0.0]) => (self.gnc.push, self.halting) = ([0.0; 3], self.close()),
             Guide::Translate(v) => {
                 for (p, v) in self.gnc.push.iter_mut().zip(v) {
                     *p = (*p + v as f64).clamp(-20.0, 20.0);
@@ -909,7 +1372,7 @@ impl Mission {
         if self.burning.is_some() {
             return self.burn(dt);
         }
-        if self.thinking.is_some() || (self.auto && self.station.is_none() && self.order.is_none() && self.status == Status::Cruise && self.ms >= self.check) {
+        if self.thinking.is_some() && self.auto || (self.auto && !self.close() && self.order.is_none() && self.status == Status::Cruise && self.ms >= self.check) {
             self.think();
             // Enquanto pensa, o relógio quase para.
             if self.thinking.is_some() {
@@ -919,17 +1382,35 @@ impl Mission {
         let mut end = self.ms + dt * 1000.0;
         if let Some(o) = self.order {
             end = end.min(o.start);
-        } else if self.auto && self.station.is_none() && self.status == Status::Cruise {
+        } else if self.auto && !self.close() && self.status == Status::Cruise {
             end = end.min(self.check.max(self.ms));
         }
         let from = self.ms;
         if end > self.ms {
+            let capsule = self.space.capsule;
             let path = propagate(&self.s, self.ms, end, None, |p| {
+                if capsule.is_some() && norm(p.r) < 6600.0 {
+                    return ascent::place(p.r, p.t).2 < entry::EDGE;
+                }
                 let b = dominant(p.r, p.t);
                 norm(sub(p.r, position(b, p.t))) - b.radius() < b.air().max(0.1) * 0.8
             });
             let p = path.last().unwrap();
             (self.s, self.ms) = (p.state(), p.t);
+            if let Some(c) = capsule.filter(|_| norm(self.s.r) < 6600.0 && ascent::place(self.s.r, self.ms).2 < entry::EDGE) {
+                // Larga o módulo de serviço e vira o escudo para a frente.
+                self.craft.shed();
+                self.reentry = Some(Reentry::new(c, self.craft.mass()));
+                (self.station, self.order, self.before) = (None, None, None);
+                self.nodes.clear();
+                let a = self.around();
+                self.gnc.bank = entry::NOMINAL;
+                self.gnc.point(Pointing::Entry, &a);
+                self.gnc.push = [0.0; 3];
+                self.helped = false;
+                self.rev += 1;
+                return (self.ms - from) / 1000.0;
+            }
             let b = self.body();
             if self.body_height() < b.air().max(0.1) * 0.8 {
                 // Bateu ou entrou na atmosfera: acabou.

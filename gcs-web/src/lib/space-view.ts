@@ -14,6 +14,7 @@ import { num, t as tr } from './i18n'
 import { BODY_NAME } from './labels'
 import { mission } from './mission'
 import { atmosphere, stars } from './scenery'
+import { stationAt } from './pilot'
 import { listen, station } from './store'
 import { fmtKm } from './units'
 
@@ -50,6 +51,8 @@ export class SpaceView {
   private path = new THREE.Group()
   private rings = new THREE.Group()
   private ringsAt = NaN
+  private port = new THREE.Group()
+  private portAt = NaN
   private drawn: Drawn[] = []
   private markers = new Map<string, Marker>()
   private stop: (() => void)[] = []
@@ -101,7 +104,7 @@ export class SpaceView {
       this.scene.add(m)
     }
     this.bodies.get('earth')!.add(atmosphere(ball, this.light.position))
-    this.scene.add(this.light, new THREE.AmbientLight('#8fa4c8', 0.7), this.path, this.rings, stars())
+    this.scene.add(this.light, new THREE.AmbientLight('#8fa4c8', 0.7), this.path, this.rings, this.port, stars())
 
     const c = this.renderer.domElement
     const on = <K extends keyof HTMLElementEventMap>(el: HTMLElement | Window, k: K, f: (e: HTMLElementEventMap[K]) => void) => {
@@ -148,6 +151,7 @@ export class SpaceView {
     this.controls.dispose()
     this.clear(this.path)
     this.clear(this.rings)
+    this.clear(this.port)
     this.scene.traverse((o) => {
       const m = o as THREE.Mesh
       m.geometry?.dispose()
@@ -303,6 +307,25 @@ export class SpaceView {
     if (n) dir.copy(n.pos).normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), 0.5).add(new THREE.Vector3(0, 0.45, 0)).normalize()
     this.camera.position.copy(dir.multiplyScalar(Math.max(k, R * 3.2)))
     this.controls.update()
+  }
+
+  /** A estação do simulador, enquanto a nave vai até ela. */
+  private drawStation(ms: number) {
+    const st = mission.focus === 'earth' ? stationAt(ms) : null
+    if (!st) {
+      if (!Number.isNaN(this.portAt)) { this.clear(this.port); this.portAt = NaN; this.unmark('port3') }
+      return
+    }
+    // A órbita dela quase não muda: basta redesenhar de vez em quando.
+    if (!(Math.abs(ms - this.portAt) < DAY / 2)) {
+      this.portAt = ms
+      this.clear(this.port)
+      const P = A.elements(st).period
+      this.port.add(this.line(Array.from({ length: 181 }, (_, i) => three(A.kepler(st, (i / 180) * P, BODY.earth.mu).r)), '#f5b43a', 1.3, 0.6))
+    }
+    const el = this.mark('port3', 'craft3 port3', this.at(st.r, ms))
+    if (!el.childElementCount) el.innerHTML = '<svg viewBox="0 0 24 24"><path d="M1 7h5v10H1zM18 7h5v10h-5zM9 9h6v6H9zM6 12h3M15 12h3"/></svg><span></span>'
+    el.querySelector('span')!.textContent = tr('estação')
   }
 
   private drawRings(ms: number) {
@@ -482,6 +505,7 @@ export class SpaceView {
     this.light.position.copy(this.at(A.position('sun', ms), ms))
     if (f === 'sun') this.light.position.set(0, 0, 0)
     this.drawRings(ms)
+    this.drawStation(ms)
     for (const [b, m] of this.bodies) {
       m.position.copy(this.at(A.position(b, ms), ms))
       const px = (BODY[b].radius / U / Math.max(1e-6, m.position.distanceTo(this.camera.position))) * (this.h / 2) / Math.tan((this.camera.fov * Math.PI) / 360)

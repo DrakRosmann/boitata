@@ -4,7 +4,7 @@ use crate::{online, station, Shared};
 use boitata_bridge::motor::parse_eng;
 use boitata_bridge::simctl::SimCommand;
 use boitata_bridge::{profile::Kind, simulator::onboard_params};
-use boitata_core::msg::{Cmd, Pointing, State};
+use boitata_core::msg::{Cmd, Equipment, Pointing, State};
 use boitata_core::params::Params;
 use serde::Deserialize;
 use serde_json::json;
@@ -27,6 +27,8 @@ pub enum Command {
     Spin { axis: u8, rate: f64 },
     Translate { v: [f64; 3] },
     Burn { dv: f32 },
+    /// Fecha um grupo de propulsores ou troca de sensor (`what`: thrusters ou sensor).
+    Switch { what: String, to: u8 },
     /// Manda ao veículo os parâmetros que saem do perfil (estágios e altitudes dos paraquedas).
     PushProfile,
     CountStart,
@@ -77,7 +79,7 @@ pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
             if matches!(cmd, Cmd::PadArm | Cmd::PadFire) {
                 return Err("a caixa de ignição só é acionada pela contagem".into());
             }
-            if matches!(cmd, Cmd::ParamSet | Cmd::LogRead | Cmd::LogErase | Cmd::Point | Cmd::Turn | Cmd::Spin | Cmd::Translate | Cmd::Burn) {
+            if matches!(cmd, Cmd::ParamSet | Cmd::LogRead | Cmd::LogErase | Cmd::Point | Cmd::Turn | Cmd::Spin | Cmd::Translate | Cmd::Burn | Cmd::Switch) {
                 return Err("esse comando tem um pedido próprio na ponte".into());
             }
             let arg = match cmd {
@@ -100,6 +102,14 @@ pub fn execute(s: &Arc<Shared>, c: Command) -> Result<(), String> {
             s.link.command(Cmd::Translate, &a)
         }
         Command::Burn { dv } => s.link.command(Cmd::Burn, &dv.to_be_bytes()),
+        Command::Switch { what, to } => {
+            let e = match what.as_str() {
+                "thrusters" => Equipment::Thrusters,
+                "sensor" => Equipment::Sensor,
+                _ => return Err(format!("comando desconhecido: {what}")),
+            };
+            s.link.command(Cmd::Switch, &[e as u8, to])
+        }
         Command::ParamSet { name, value } => set_param(s, &name, value),
         Command::PushProfile => {
             let p = s.station.lock().unwrap().profile.clone();

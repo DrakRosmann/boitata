@@ -75,7 +75,7 @@ const falhas = await suite('Ponte + simulador', [
     verdade(c.t.pad.siren, 'a sirene devia tocar')
     verdade(!c.t.prop.measured && c.t.prop.stages[0].state === 'ready' && c.t.prop.stages[0].prop === c.t.prop.stages[0].full && c.t.prop.thrust === 0, JSON.stringify(c.t.prop))
     await c.until(() => c.events.includes('Liftoff'), 12_000, 'decolagem')
-    await c.until(() => c.t.prop.stages[0].state === 'lit' && c.t.prop.stages[0].prop < c.t.prop.stages[0].full * 0.8 && c.t.q > 100, 5_000, 'propelente caindo')
+    await c.until(() => c.t.prop.stages[0].state === 'lit' && c.t.prop.stages[0].prop < c.t.prop.stages[0].full * 0.8 && c.t.q > 100 && c.t.coast, 5_000, 'propelente caindo')
     verdade(c.t.prop.twr > 1 && c.t.att.pitch > 60 && c.t.coast.apogee > c.t.alt, JSON.stringify([c.t.prop, c.t.att, c.t.coast]))
     await c.until(() => c.t.state === 'Coast' && c.t.impact, 10_000, 'onde cai sem paraquedas')
     verdade(c.t.impact.v > 60 && c.t.impact.eta > 10, JSON.stringify(c.t.impact))
@@ -436,6 +436,91 @@ const falhas = await suite('Ponte + simulador', [
     await c.until(() => c.last.sim.sim.mission.status === 'done', 5_000, 'missão cumprida')
     c.send({ cmd: 'uplink', name: 'Undock' })
     await c.until(() => c.events.includes('Undocked') && c.t.dock.pos[0] > 0.5, 20_000, 'solta')
+  })],
+
+  ['volta da estação: solta, freia, escudo na frente, paraquedas na área e nota', () => com({ preset: 'capsula', sim: ['--scenario', 'volta'] }, async (s, c) => {
+    const m = () => c.last.sim?.sim?.mission
+    await c.until(() => m()?.phase === 'docked' && c.t.dock?.state === 'Docked', 15_000, 'presa na estação')
+    await c.until(() => c.events.includes('Undocked'), 40_000, 'soltou')
+    await c.until(() => m().phase === 'home' && m().zone && m().brake, 60_000, 'área e queima escolhidas')
+    const zone = m().zone
+    await c.until(() => c.events.includes('Entry'), 60_000, 'atmosfera')
+    await c.until(() => c.t.state === 'Entry' && c.t.craft.mode === 'Entry', 3_000, 'escudo para a frente')
+    c.send({ cmd: 'sim', do: { speed: 20 } })
+    // Cedo demais para o pano.
+    igual((await c.uplink('Deploy', 0)).reason, 'BadState', 'paraquedas recusado no alto')
+    await c.until(() => c.t.entry?.flux > 50 && c.t.entry.shield > 600, 60_000, 'calor')
+    await c.until(() => c.t.entry.g > 2 && c.t.splash, 60_000, 'força G e queda prevista')
+    igual(c.t.splash.zone.id, zone, 'área')
+    await c.until(() => c.t.state === 'Mains' && c.t.entry.mains === 4, 120_000, 'quatro paraquedas')
+    await c.until(() => c.t.state === 'Down' && m().status === 'done' && m().score, 90_000, 'na água')
+    const i = Object.fromEntries(m().score.items.map((x) => [x.id, x.value]))
+    verdade(m().score.kind === 'splash' && m().score.auto && i.miss_km < 15 && i.max_g < 8, JSON.stringify(m().score))
+  })],
+
+  ['missão tripulada: da rampa até acoplar', async () => {
+    const s = await pilha({ sim: ['--scenario', 'tripulada'] })
+    try {
+      const c = await s.cliente(), m = () => c.last.sim.sim.mission
+      await c.until(() => c.last.sim?.sim?.mission && c.last.station.profile.space?.capsule && c.last.ascent?.climb && c.last.station.launch.count_s, 15_000, 'cenário aplicado')
+      verdade(c.last.ascent.climb.ok, 'subida prevista')
+      c.send({ cmd: 'config_set', patch: { launch: { ...c.last.station.launch, count_s: 12, holds: [], checklist: [], polls: [] } } })
+      await c.until(() => c.last.station.launch.count_s === 12, 3_000, 'contagem curta')
+      igual((await c.uplink('Arm')).result, 'Ok', 'armar')
+      await c.until(() => c.t.armed, 3_000, 'armado')
+      c.send({ cmd: 'count_start' })
+      await c.until(() => c.events.includes('Liftoff'), 30_000, 'decolagem')
+      c.send({ cmd: 'sim', do: { speed: 0 } })
+      await c.until(() => m().phase === 'chase' && m().station?.r.length === 3, 90_000, 'atrás da estação')
+      const fim = Date.now() + 150_000
+      while (!c.events.includes('Docked')) {
+        verdade(Date.now() < fim && m().status !== 'failed', `não acoplou: ${m().phase} ${c.events}`)
+        if (m().phase === 'chase') c.send({ cmd: 'sim', do: 'skip' })
+        await sleep(700)
+      }
+      verdade(c.events.filter((e) => e === 'BurnStart').length >= 2, 'queimas do encontro')
+    } finally { s.stop() }
+  }],
+
+  ['pouso na Lua: assume, muda a velocidade pedida, para no ar e devolve', () => com({ preset: 'modulo_lunar', sim: ['--scenario', 'pouso_lua'] }, async (s, c) => {
+    const m = () => c.last.sim?.sim?.mission, l = () => c.t.lander
+    await c.until(() => l() && m()?.phase === 'landing' && m().autopilot, 15_000, 'descendo')
+    igual(c.t.craft.mode, 'Land', 'modo de apontar')
+    c.send({ cmd: 'sim', do: { speed: 20 } })
+    await c.until(() => l().h < 500 && Math.abs(l().v[0]) < 40, 90_000, 'perto do chão')
+    c.send({ cmd: 'sim', do: { speed: 4 } })
+    c.send({ cmd: 'translate', v: [0, 0, 0] })
+    await c.until(() => !m().autopilot && Math.hypot(...l().v) < 0.6, 40_000, 'parada no ar')
+    c.send({ cmd: 'translate', v: [0, 2, 0] })
+    await c.until(() => Math.abs(l().v[1] - 2) < 0.4 && Math.abs(l().want[1] - 2) < 0.1, 20_000, 'andando para a direita')
+    verdade(c.t.prop === undefined || c.t.space, 'nave')
+    c.send({ cmd: 'sim', do: { autopilot: true } })
+    await c.until(() => l().contact === 'Down' && c.t.state === 'Down' && m().score, 60_000, 'no chão')
+    // Quem mexeu no meio não leva a nota do piloto automático como recorde.
+    verdade(m().score.kind === 'moon' && m().score.total > 60, JSON.stringify(m().score))
+  })],
+
+  ['falhas na acoplagem: sensor torto e propulsor emperrado, contornados pela estação', () => com({ preset: 'capsula', sim: ['--scenario', 'acoplagem'] }, async (s, c) => {
+    const m = () => c.last.sim?.sim?.mission, sim = (x) => c.send({ cmd: 'sim', do: x })
+    await c.until(() => c.t.dock?.state === 'Free' && m(), 10_000, 'perto do porto')
+    c.send({ cmd: 'point', mode: 'Dock' })
+    await c.until(() => c.t.space.point_err < 0.2, 30_000, 'alinhada')
+    sim({ fails: ['thruster'] })
+    await c.until(() => Math.hypot(...c.t.dock.vel) > 0.08, 30_000, 'jato emperrado empurrando')
+    c.send({ cmd: 'switch', what: 'thrusters', to: 1 })
+    await c.until(() => m().closed === 1, 5_000, 'grupo A fechado')
+    c.send({ cmd: 'switch', what: 'thrusters', to: 3 })
+    await c.until(() => c.texts.some((t) => t.startsWith('Switch: Invalid')), 3_000, 'grupo que não existe')
+    c.send({ cmd: 'switch', what: 'thrusters', to: 2 })
+    await c.until(() => m().closed === 2, 5_000, 'grupo B fechado')
+    sim({ fails: ['camera', 'sensor'] })
+    await c.until(() => m().camera?.on === false, 5_000, 'câmera apagada')
+    c.send({ cmd: 'switch', what: 'sensor', to: 1 })
+    await c.until(() => m().reserve === true, 5_000, 'sensor reserva')
+    sim({ autopilot: true })
+    sim({ speed: 20 })
+    await c.until(() => c.t.dock.state === 'Docked' && m().score, 60_000, 'acoplada')
+    igual([m().score.kind, m().score.items.map((i) => i.id).join()], ['dock', 'off,closing,drift,tilt,hits,minutes,spent'], 'nota')
   })],
 
   ['rastreador GPS simples (NMEA) aparece no mapa', async () => {

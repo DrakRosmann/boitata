@@ -4,6 +4,7 @@
 //! uma gravação: um rádio de verdade não mexe no relógio da estação. O conteúdo é JSON em pedaços.
 
 use crate::profile::{Burn, FlightPlan};
+use crate::score::Score;
 use crate::simulator::Fail;
 use boitata_core::frame::Packet;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -14,6 +15,7 @@ const PART: usize = 120;
 
 /// O que o simulador conta de si, algumas vezes por segundo.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SimState {
     /// Muda a cada recomeço: a estação esquece o voo anterior.
     pub run: u32,
@@ -32,7 +34,16 @@ pub struct SimState {
     pub mission: Option<MissionState>,
 }
 
+/// Como a câmera do porto vê a estação de verdade, mesmo com o sensor medindo torto.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Camera {
+    pub on: bool,
+    /// Do anel da nave ao porto, m, nos eixos do porto.
+    pub pos: [f64; 3],
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MissionState {
     /// pad, climb, cruise, done ou failed.
     pub status: String,
@@ -51,6 +62,18 @@ pub struct MissionState {
     /// Muda quando o plano muda.
     pub rev: u32,
     pub plan: Option<FlightPlan>,
+    /// Parte do voo: climb, cruise, chase, approach, docked, home, entry ou landing.
+    pub phase: String,
+    /// Onde está a estação a alcançar, km e km/s, na hora `epoch`.
+    pub station: Option<crate::astro::State>,
+    pub camera: Option<Camera>,
+    /// Grupo de propulsores fechado (0, nenhum) e sensor reserva em uso.
+    pub closed: u8,
+    pub reserve: bool,
+    /// Área de pouso escolhida, e a queima que leva até ela: hora do meio e m/s.
+    pub zone: Option<String>,
+    pub brake: Option<(f64, f64)>,
+    pub score: Option<Score>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

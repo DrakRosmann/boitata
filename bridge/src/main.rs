@@ -740,7 +740,10 @@ async fn periodic(shared: Arc<Shared>) {
 
         let (mut v, new_track) = {
             let st = shared.station.lock().unwrap().clone();
-            let veh = shared.vehicle.lock().unwrap();
+            let mut veh = shared.vehicle.lock().unwrap();
+            if tick.is_multiple_of(10) {
+                veh.foresee(&st.profile);
+            }
             if veh.track.len() < sent_track {
                 sent_track = 0;
                 shared.emit(json!({"type": "track_reset"}));

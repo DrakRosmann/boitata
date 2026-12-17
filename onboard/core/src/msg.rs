@@ -27,6 +27,8 @@ pub mod id {
     pub const TRAJECTORY: u16 = 12;
     pub const ATTITUDE: u16 = 13;
     pub const TARGET: u16 = 14;
+    pub const ENTRY: u16 = 15;
+    pub const LANDER: u16 = 16;
 }
 
 macro_rules! code_enum {
@@ -90,6 +92,13 @@ code_enum! {
         Nominal = 22,
         Science = 23,
         Downlink = 24,
+        /// Cápsula atravessando a atmosfera.
+        Entry = 25,
+        /// Cápsula nos paraquedas de frenagem, e depois nos principais.
+        Drogues = 26,
+        Mains = 27,
+        /// Nave pousada, na água ou noutro astro.
+        Down = 28,
     }
 }
 
@@ -129,6 +138,8 @@ code_enum! {
         Docked = 26,
         Undocked = 27,
         HardContact = 28,
+        /// A cápsula chegou ao alto da atmosfera.
+        Entry = 29,
     }
 }
 
@@ -167,6 +178,8 @@ code_enum! {
         EngineCut = 20,
         /// Nave: solta do porto.
         Undock = 21,
+        /// Nave: isola propulsores ou troca de sensor (args: `Equipment`, posição u8).
+        Switch = 22,
         PadArm = 32,
         PadDisarm = 33,
         PadFire = 34,
@@ -195,6 +208,30 @@ code_enum! {
         Dock = 11,
         /// Parada, ou girando como mandaram, em relação ao horizonte local (LVLH).
         Manual = 12,
+        /// Escudo térmico para a frente, na reentrada; girar no eixo x inclina a sustentação.
+        Entry = 13,
+        /// Pouso com motor: o computador inclina a nave para dar a velocidade pedida.
+        Land = 14,
+    }
+}
+
+code_enum! {
+    /// O que o `Switch` muda.
+    Equipment {
+        /// Grupos de propulsores: 0 os dois abertos, 1 fecha o A, 2 fecha o B.
+        Thrusters = 0,
+        /// Sensor de aproximação: 0 o principal, 1 o reserva.
+        Sensor = 1,
+    }
+}
+
+/// Posições que cada `Equipment` tem.
+impl Equipment {
+    pub fn positions(self) -> u8 {
+        match self {
+            Equipment::Thrusters => 3,
+            Equipment::Sensor => 2,
+        }
     }
 }
 
@@ -500,6 +537,33 @@ code_enum! {
 }
 
 message! {
+    /// Reentrada, 5 Hz: força sentida (m/s²), calor no escudo (kW/m²), temperatura dele, e quantos
+    /// paraquedas principais estão abertos, de quantos.
+    Entry { t_ms: u32, acc: f32, flux: f32, shield_c: i16, mains: u8, fitted: u8 }
+}
+
+message! {
+    /// Pouso com motor, 5 Hz. Eixos do lugar do pouso, fixos: x para a frente, y à direita, z para
+    /// cima. `h`: altura do trem de pouso sobre o chão, pelo radar; `x` e `y`: quanto falta até o alvo;
+    /// `v` e `w`: velocidade medida e pedida, m/s; `throttle`, %. `p`: quaternion que leva desses eixos
+    /// (frente, direita, baixo) ao referencial do `Trajectory`.
+    Lander {
+        t_ms: u32, contact: u8, h: f32, x: f32, y: f32, vx: f32, vy: f32, vz: f32, wx: f32, wy: f32, wz: f32,
+        throttle: u8, pw: i16, px: i16, py: i16, pz: i16,
+    }
+}
+
+code_enum! {
+    /// `Lander::contact`.
+    Contact {
+        Flying = 0,
+        Down = 1,
+        /// Tombou ou se desfez.
+        Crashed = 2,
+    }
+}
+
+message! {
     /// Elementos médios (TEME, para o SGP4) da órbita da nave, a cada 10 s.
     Orbit {
         epoch_ms: u64, mean_motion: f64, ecc: f32, inc: f32, raan: f32, argp: f32, mean_anomaly: f32, bstar: f32,
@@ -595,6 +659,12 @@ impl Command {
     pub fn arg_axis(&self) -> Option<(u8, i16)> {
         let mut r = R(&self.args);
         Some((r.u8().filter(|a| *a < 3)?, r.i16()?))
+    }
+    /// Argumentos do `Switch`.
+    pub fn arg_switch(&self) -> Option<(Equipment, u8)> {
+        let mut r = R(&self.args);
+        let e = Equipment::from_u8(r.u8()?)?;
+        Some((e, r.u8().filter(|v| *v < e.positions())?))
     }
     /// Argumentos do `Translate`.
     pub fn arg_vec(&self) -> Option<[i16; 3]> {

@@ -32,6 +32,8 @@ pub enum Mission {
     Moon,
     Mars,
     Venus,
+    /// Encontrar a estação em órbita da Terra, acoplar e voltar.
+    Station,
 }
 
 /// Órbita em que a nave começa, enquanto não há TLE nem os elementos que ela manda.
@@ -65,6 +67,19 @@ pub struct SpaceStage {
     pub engine: Engine,
 }
 
+/// Cápsula que volta: escudo, sustentação e paraquedas.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Capsule {
+    pub diameter_m: f64,
+    pub cd: f64,
+    /// Sustentação sobre arrasto, voando um pouco torta.
+    pub ld: f64,
+    /// Os de frenagem, juntos, e os principais, juntos.
+    pub drogue: Chute,
+    pub main: Chute,
+    pub mains: u8,
+}
+
 /// Queima planejada: instante (ms Unix) e m/s nos eixos progrado, normal e radial.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Burn {
@@ -95,6 +110,7 @@ pub struct Space {
     pub stages: Vec<SpaceStage>,
     /// Foguete que leva a nave; sem ele, ela já está em órbita.
     pub launcher: Option<Launcher>,
+    pub capsule: Option<Capsule>,
     pub plan: Option<FlightPlan>,
 }
 
@@ -110,6 +126,11 @@ impl Space {
         }
         if self.stages.len() > 6 || !ok(self.payload_kg, 0.0, 1e6) || self.stages.iter().any(|s| !ok(s.dry_kg, 0.0, 1e6) || !ok(s.prop_kg, 0.0, 1e7) || !ok(s.engine.thrust_n, 0.0, 1e8) || !ok(s.engine.isp_s, 1.0, 20_000.0)) {
             return Err("estágios da nave: massa, empuxo ou impulso específico inválido".into());
+        }
+        if let Some(c) = &self.capsule
+            && !(ok(c.diameter_m, 0.2, 12.0) && ok(c.cd, 0.3, 3.0) && ok(c.ld, 0.0, 1.0) && ok(c.drogue.cda(), 0.01, 1e5) && ok(c.main.cda(), 0.01, 1e6))
+        {
+            return Err("cápsula: diâmetro, arrasto ou paraquedas inválido".into());
         }
         if let Some(l) = &self.launcher {
             l.check()?;
@@ -216,7 +237,14 @@ pub fn presets() -> Vec<(&'static str, Profile)> {
         ("balao", Profile { name: "Sonda em balão (30 km)".into(), kind: Kind::Probe, ..hpr.clone() }),
         ("nave", on(0, craft("CubeSat em órbita baixa", 437.5, Mission::Earth, (500.0, 500.0, 97.4), (0.0, None), 4.0, vec![stage(0.8, 0.4, "Gás frio 50 mN")]))),
         ("observacao", on(0, craft("Observação da Terra", 2250.0, Mission::Earth, (520.0, 520.0, 97.5), (0.0, None), 130.0, vec![stage(20.0, 25.0, "Hidrazina 22 N")]))),
-        ("capsula", on(2, craft("Cápsula tripulada", 2216.0, Mission::Earth, (420.0, 420.0, 51.6), (0.0, None), 9600.0, vec![stage(800.0, 1600.0, "Bipropelente 4 kN")]))),
+        ("capsula", {
+            // Sobe a uma órbita baixa e de lá alcança a estação, que fica à altura do destino.
+            let mut p = on(2, craft("Cápsula tripulada", 2216.0, Mission::Station, (210.0, 210.0, 51.6), (420.0, None), 9600.0, vec![stage(800.0, 1800.0, "Bipropelente 4 kN")]));
+            p.space.capsule = Some(Capsule { diameter_m: 3.9, cd: 1.3, ld: 0.25, drogue: Chute { diameter_m: 10.5, cd: 0.8 }, main: Chute { diameter_m: 70.0, cd: 0.8 }, mains: 4 });
+            p.recovery = Recovery { main_alt: 1800.0, drogue_alt: 5500.0, drogue_delay: 0.0 };
+            p
+        }),
+        ("modulo_lunar", craft("Módulo de pouso lunar", 2250.0, Mission::Moon, (0.0, 0.0, 0.0), (15.0, Some(100.0)), 4500.0, vec![stage(2000.0, 8200.0, "Bipropelente regulável 45 kN")])),
         ("geo", on(1, craft("Satélite geoestacionário", 4200.0, Mission::Geo, (250.0, 35_786.0, 6.0), (0.0, None), 1800.0, vec![stage(200.0, 1600.0, "Bipropelente 450 N")]))),
         (
             "lua",

@@ -32,11 +32,12 @@ export function ManeuverPanel() {
         {sp.mission === 'geo' && <><button className="btn on" disabled={mission.busy} onClick={() => mission.append((s) => A.toGeo(s, s.t))}>{tr('Levar à órbita geoestacionária')}</button>
           <p className="hint">{tr('Sai da última órbita do plano. A longitude de chegada não é escolhida.')}</p></>}
         {sp.mission === 'moon' && <Moon sp={sp} />}
+        {sp.mission === 'station' && <p className="hint">{tr('No simulador, o piloto automático alcança a estação, espera a hora de voltar e freia para cair numa das áreas de pouso.')}</p>}
         {(sp.mission === 'mars' || sp.mission === 'venus') && <Planet key={sp.mission} sp={sp} body={sp.mission} />}
         {mission.busy && <p className="hint" role="status">{tr('Calculando…')}</p>}
         {mission.note && <p className="warnbox" role="status">{mission.note}</p>}
       </div>
-      <details open={sp.mission === 'earth'}><summary>{tr('Manobras prontas')}<span className="ch"><Icon.chevron /></span></summary><div className="db"><Tools /></div></details>
+      <details open={sp.mission === 'earth' || sp.mission === 'station'}><summary>{tr('Manobras prontas')}<span className="ch"><Icon.chevron /></span></summary><div className="db"><Tools /></div></details>
       <div className="rp-h static">{tr('Queimas')}<span className="sp" />{mission.nodes.length > 0 && <Confirm ask={tr('Apagar todas?')} onConfirm={() => mission.clear()}>{tr('Limpar')}</Confirm>}</div>
       <NodeList />
     </>

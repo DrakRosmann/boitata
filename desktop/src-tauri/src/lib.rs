@@ -105,13 +105,13 @@ impl LinkConfig {
 fn one_of(what: &str, list: &[&'static str], v: &str) -> Result<String, String> {
     list.iter().find(|k| **k == v).map(|k| k.to_string()).ok_or_else(|| format!("{what} do simulador: valor inválido {v:?}"))
 }
-const PRESETS: [&str; 15] = [
-    "iniciante", "modelo", "alta_potencia", "dois_estagios", "universitario", "sondagem_leve", "sondagem", "balao", "nave", "observacao", "geo", "lua", "lua_passagem", "marte", "venus",
+const PRESETS: [&str; 17] = [
+    "iniciante", "modelo", "alta_potencia", "dois_estagios", "universitario", "sondagem_leve", "sondagem", "balao", "nave", "observacao", "geo", "lua", "lua_passagem", "marte", "venus", "capsula", "modulo_lunar",
 ];
-const FAILS: [&str; 11] = ["ignition", "drogue", "main", "baro", "gps", "continuity", "radio", "reset", "engine", "second_stage", "burn"];
-const SCENARIOS: [&str; 21] = [
+const FAILS: [&str; 14] = ["ignition", "drogue", "main", "baro", "gps", "continuity", "radio", "reset", "engine", "second_stage", "burn", "thruster", "sensor", "camera"];
+const SCENARIOS: [&str; 26] = [
     "primeiro", "competicao", "vento", "dois_estagios", "sondagem", "sem_piloto", "sem_radio", "reinicio", "nao_acende", "surpresa", "balao", "balao_jato", "cubesat", "observacao", "motor_a_menos", "geo",
-    "lua_passagem", "lua", "lua_falha", "marte", "venus",
+    "lua_passagem", "lua", "lua_falha", "marte", "venus", "tripulada", "acoplagem", "acoplagem_falhas", "volta", "pouso_lua",
 ];
 
 /// Argumentos do veículo simulado. `profile`: arquivo com o perfil da estação ("meu").

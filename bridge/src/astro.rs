@@ -74,7 +74,7 @@ pub fn unit(a: V3) -> V3 {
     if n > 0.0 { scale(a, 1.0 / n) } else { a }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct State {
     pub r: V3,
     pub v: V3,

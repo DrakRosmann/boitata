@@ -1,15 +1,18 @@
 //! O que a estação sabe do veículo agora, e o que dá para concluir daí: distância, para onde
 //! apontar a antena, vento medido e pouso previsto.
 
+use boitata_bridge::adcs::Quat;
 use boitata_bridge::astro::{self, Body};
+use boitata_bridge::entry;
 use boitata_bridge::geo::{self, dist_bearing};
+use boitata_bridge::mission::nearest;
 use boitata_bridge::orbit::{tle_from_orbit, Sat};
 use boitata_bridge::physics::{air, terminal, WindLayer};
 use boitata_bridge::planner::{predict_apogee, predict_impact, predict_landing, Site};
 use boitata_bridge::profile::{Kind, Profile};
 use boitata_bridge::propulsion::{self, Burn};
 use boitata_core::frame::Packet;
-use boitata_core::msg::{self, Attitude, Docking, Pointing, Target, deploy, flag, id, Ack, Class, Cmd, Env, Event, EventCode, LogInfo, Nav, Orbit, PadStatus, Param, Reason, Space, State, Status, Trajectory};
+use boitata_core::msg::{self, Attitude, Contact, Docking, Entry, Lander, Pointing, Target, deploy, flag, id, Ack, Class, Cmd, Env, Event, EventCode, LogInfo, Nav, Orbit, PadStatus, Param, Reason, Space, State, Status, Trajectory};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -61,6 +64,10 @@ pub struct Vehicle {
     pub craft: Option<Attitude>,
     /// Porto à vista da nave, e quando a notícia dele chegou.
     pub target: Option<(Target, Instant)>,
+    pub entry: Option<Entry>,
+    pub lander: Option<Lander>,
+    /// Pouso previsto da cápsula.
+    splash: Option<entry::Splash>,
     /// Instante da decolagem, ms Unix, de quem manda a trajetória com a hora.
     liftoff_epoch: Option<f64>,
     /// Astro em volta do qual ela está, e o que já se contou dela lá.
@@ -206,7 +213,7 @@ impl Vehicle {
                     if self.status.is_none_or(|o| o.session != s.session) {
                         news.push(News::Session { pad: false, session: s.session });
                         self.params.clear();
-                        (self.craft, self.target) = (None, None);
+                        (self.craft, self.target, self.entry, self.lander) = (None, None, None, None);
                         // Reiniciou na bancada: números e relógio recomeçam, e um evento novo pode
                         // ser igual a um velho. Em voo os dois continuam, e os eventos ainda repetidos
                         // pelo rádio já foram vistos.
@@ -253,6 +260,8 @@ impl Vehicle {
             }
             id::ATTITUDE => self.craft = Attitude::decode(b).or(self.craft),
             id::TARGET => self.target = Target::decode(b).map(|a| (a, Instant::now())).or(self.target),
+            id::ENTRY => self.entry = Entry::decode(b).or(self.entry),
+            id::LANDER => self.lander = Lander::decode(b).or(self.lander),
             id::LOG_INFO => news.extend(LogInfo::decode(b).map(News::LogInfo)),
             id::LOG_DATA => news.push(News::LogData(b.to_vec())),
             _ => {}
@@ -583,6 +592,28 @@ impl Vehicle {
         free.then(|| predict_impact((lat, lon), n.alt as f64, [n.ve as f64, n.vn as f64, n.vz as f64], mass, cda, site.elev, &self.wind(planned)))
     }
 
+    /// Onde a cápsula cai, pela trajetória que ela manda. Pesado demais para cada pacote: uma vez por segundo.
+    pub fn foresee(&mut self, p: &Profile) {
+        self.splash = None;
+        let (Some(c), Some(j)) = (p.space.capsule, self.trajectory.filter(|_| self.in_space() && self.state() != Some(State::Down))) else { return };
+        let (s, ms) = (astro::State { r: [j.x, j.y, j.z], v: [j.vx, j.vy, j.vz] }, j.epoch_ms as f64);
+        if astro::norm(s.r) > 10_000.0 {
+            return;
+        }
+        let fall = |b: f64| entry::predict(&c, &p.recovery, p.space.payload_kg, &s, ms, b);
+        self.splash = match self.craft.filter(|a| self.entry.is_some() && a.mode == Pointing::Entry as u8) {
+            // A inclinação de agora, até o fim.
+            Some(a) => fall(entry::bank(Quat([a.qw, a.qx, a.qy, a.qz].map(|v| v as f64 / msg::Q as f64)), &s)),
+            // Ainda em órbita: para que lado vai inclinar não se sabe, e vale o meio.
+            None => fall(entry::NOMINAL).zip(fall(-entry::NOMINAL)).map(|(a, b)| {
+                let (d, dir) = dist_bearing((a.lat, a.lon), (b.lat, b.lon));
+                let (e, n) = (d / 2.0 * dir.to_radians().sin(), d / 2.0 * dir.to_radians().cos());
+                let (lat, lon) = geo::offset(a.lat, a.lon, e, n);
+                entry::Splash { lat, lon, ..a }
+            }),
+        };
+    }
+
     /// Órbita calculada do estado que a nave manda, ou dos elementos dela.
     pub fn onboard_sat(&self) -> Option<Sat> {
         if let Some(j) = self.trajectory {
@@ -639,6 +670,18 @@ impl Vehicle {
         let dock = self.target.filter(|(_, at)| craft.is_some() && self.heard.is_some_and(|h| h.duration_since(*at) < Duration::from_secs(3))).map(|(t, _)| {
             json!({"t_ms": t.t_ms, "state": Docking::from_u8(t.state).map(Docking::name), "pos": [t.x, t.y, t.z], "vel": [t.vx, t.vy, t.vz], "q": quat([t.pw, t.px, t.py, t.pz])})
         });
+        let entry = self.entry.filter(|_| self.in_space()).map(|e| json!({"t_ms": e.t_ms, "g": e.acc / 9.80665, "flux": e.flux, "shield": e.shield_c, "mains": e.mains, "fitted": e.fitted}));
+        let lander = self.lander.filter(|_| self.in_space()).map(|l| {
+            json!({
+                "t_ms": l.t_ms, "contact": Contact::from_u8(l.contact).map(Contact::name), "h": l.h, "x": l.x, "y": l.y, "v": [l.vx, l.vy, l.vz], "want": [l.wx, l.wy, l.wz],
+                "throttle": l.throttle, "q": quat([l.pw, l.px, l.py, l.pz]),
+            })
+        });
+        let splash = self.splash.map(|f| {
+            let (z, miss) = nearest(entry::Spot { lat: f.lat, lon: f.lon });
+            let (id, lat, lon) = entry::ZONES[z];
+            json!({"lat": f.lat, "lon": f.lon, "t": f.t, "max_g": f.max_g, "zone": {"id": id, "lat": lat, "lon": lon}, "miss": miss})
+        });
         json!({
             "connected": self.connected(), "known": self.status.is_some() || self.tracker, "tracker": self.tracker,
             "kind": self.kind(), "state": self.state().map(State::name), "stage": s.stage, "armed": h,
@@ -655,7 +698,7 @@ impl Vehicle {
             "landing": land.map(|((la, lo), eta)| json!({"lat": la, "lon": lo, "eta": eta, "dist": site.map(|s| dist_bearing((s.lat, s.lon), (la, lo)).0)})),
             "impact": hit.map(|((la, lo), eta, v)| json!({"lat": la, "lon": lo, "eta": eta, "v": v, "dist": site.map(|s| dist_bearing((s.lat, s.lon), (la, lo)).0)})),
             "loss": if rx + lost > 0 { lost as f64 * 100.0 / (rx + lost) as f64 } else { 0.0 }, "rate": rx as f64 / 5.0, "received": self.received, "lost": self.lost,
-            "pad": pad, "env": env, "space": space, "craft": craft, "dock": dock,
+            "pad": pad, "env": env, "space": space, "craft": craft, "dock": dock, "entry": entry, "lander": lander, "splash": splash,
             "prop": self.propulsion(p), "att": self.attitude(), "coast": self.coast(site, p),
             "q": self.q(), "max_q": self.max_q.0, "max_q_t": self.liftoff_ms.filter(|_| self.max_q.0 > 0.0).map(|t0| self.max_q.1.saturating_sub(t0) as f64 / 1000.0),
             "traj": self.trajectory.map(|j| json!({"ms": j.epoch_ms, "r": [j.x, j.y, j.z], "v": [j.vx, j.vy, j.vz], "thrust": j.thrust_n, "prop": j.prop_kg, "mass": j.mass_kg, "stage": j.stage, "speed": astro::norm([j.vx, j.vy, j.vz])})),

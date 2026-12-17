@@ -125,10 +125,31 @@ Os comandos de pilotagem seguem o caminho de todos os outros: a ponte assina, o 
 os argumentos e só então os entrega ao controle de atitude, por `Outputs::guide`. No simulador esse controle é o
 [`adcs.rs`](../bridge/src/adcs.rs): guarda a atitude e o alvo, gira com aceleração e velocidade limitadas e diz que
 jatos estão acesos. [`dock.rs`](../bridge/src/dock.rs) tem a estação, a posição relativa ao porto, os limites de
-contato e a guiagem do piloto automático. Perto da estação o tempo não passa de 20×.
+contato e a guiagem do piloto automático. A menos de 350 m do porto, o tempo não passa de 20×.
+
+**Encontro em órbita.** A nave sai do lançador numa órbita mais baixa que a da estação, no plano dela. O piloto
+automático, em `mission.rs`, espera o ângulo certo, sobe com duas queimas calculadas pelo problema de Lambert e corrige a
+rota quantas vezes precisar, até parar perto do porto.
+
+**Volta.** [`entry.rs`](../bridge/src/entry.rs) escolhe a próxima passagem por uma das áreas de pouso, de dia se der, e calcula
+quanto frear. Na atmosfera a cápsula voa com o escudo na frente e o centro de massa fora do eixo, o que dá um pouco de
+sustentação: girar em torno do nariz muda o lado para onde ela puxa, e é assim que se corrige o lugar da queda. Sempre
+que a conta diz que vai passar do ponto, o piloto automático inclina mais. O computador de bordo, e não o simulador,
+reconhece a atmosfera e abre os paraquedas pela altura. Com muito calor em volta o rádio some, se não houver satélites de
+comunicação no meio.
+
+**Pouso com motor.** Em [`lander.rs`](../bridge/src/lander.rs) o piloto, ou a pessoa, pede uma velocidade, e o computador inclina
+a nave e regula o motor para chegar nela. O chão sai do arquivo `gcs-web/src/assets/moon-site.json`, lido pelos dois
+lados: a cratera que aparece na tela é a mesma em que a nave pode pousar torta.
+
+**Falhas e nota.** Um propulsor emperrado continua empurrando até o grupo dele ser fechado; o sensor torto erra mais quanto
+mais perto do porto; a câmera só apaga a imagem. A nota, em [`score.rs`](../bridge/src/score.rs), vem de uma tabela: valor
+que ganha tudo, valor que não ganha nada e quanto vale cada item.
 
 Na interface, `lib/attitude.ts` faz as contas de atitude, `lib/pilot.ts` suaviza o que chega a 5 Hz e
 `lib/pilot-view.ts` desenha a vista do nariz em three.js. Sem WebGL os instrumentos continuam funcionando.
+Na reentrada e no pouso a câmera vai para fora da nave (`lib/chase.ts`). `lib/gamepad.ts` lê o controle de videogame:
+como o rádio aceita um comando por vez, o que se empurra entre um pedido e outro é somado.
 
 ## Segurança da ponte
 

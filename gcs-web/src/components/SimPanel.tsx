@@ -46,7 +46,7 @@ export function SimPanel({ close }: { close: () => void }) {
   const m = s.mission
   const speeds = m ? [0, 1, 10, 60, 600, 3600, 86_400] : [1, 2, 5, 10, 20, 60]
   const known = s.scenario ? SCENARIO[s.scenario] : undefined
-  const surprise = s.scenario === 'surpresa' && !s.fails.length
+  const surprise = (s.scenario === 'surpresa' || s.scenario === 'acoplagem_falhas') && !s.fails.length
   return (
     <div className="menu simpanel" style={{ top: 48, right: 130 }}>
       <h4>{known ? tr(known[0]) : tr('Simulador')}</h4>
@@ -86,7 +86,9 @@ function Fails({ s, surprise }: { s: SimMsg; surprise: boolean }) {
   if (!p) return null
   const list = p.kind === 'rocket' ? ['ignition', 'continuity', 'drogue', 'main', 'baro', 'gps', 'radio', 'reset']
     : p.kind === 'probe' ? ['baro', 'gps', 'radio', 'reset']
-      : p.space.launcher ? ['ignition', 'continuity', 'radio', 'engine', 'second_stage', 'burn'] : ['burn']
+      : p.space.capsule ? ['ignition', 'continuity', 'radio', 'engine', 'second_stage', 'burn', 'thruster', 'sensor', 'camera', 'drogue', 'main']
+        : p.space.launcher ? ['ignition', 'continuity', 'radio', 'engine', 'second_stage', 'burn'] : (p.space.stages[0]?.engine.thrust_n ?? 0) > 20_000 ? [] : ['burn']
+  if (!list.length) return null
   return (
     <>
       <div className="sub">{tr('Falhas')}</div>

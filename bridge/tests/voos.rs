@@ -4,7 +4,7 @@
 use boitata_bridge::mission::Status;
 use boitata_bridge::planner::Site;
 use boitata_bridge::profile::presets;
-use boitata_bridge::simulator::{Board, Config, Fail, Sim};
+use boitata_bridge::simulator::{Board, Config, Fail, Sim, Start};
 use boitata_core::auth::DEFAULT_KEY;
 use boitata_core::fc::TxQueue;
 use boitata_core::frame::Packet;
@@ -31,7 +31,7 @@ struct Voo {
 impl Voo {
     fn new(preset: &str, fail: &[Fail]) -> Voo {
         let p = presets().into_iter().find(|p| p.0 == preset).unwrap().1;
-        let cfg = Config { site: SITE, wind: (90.0, 4.0), rail: (4.0, 90.0), fail: fail.to_vec(), no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: preset == "nave", dock: preset == "capsula", date: None };
+        let cfg = Config { site: SITE, wind: (90.0, 4.0), rail: (4.0, 90.0), fail: fail.to_vec(), no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: preset == "nave", from: if preset == "capsula" { Start::Near } else { Start::Normal }, date: None };
         let placa = Board::new(&p, DEFAULT_KEY, 1);
         let sessao = placa.fc.status().session;
         let mut v = Voo { sim: Sim::new(cfg, p).unwrap(), placa, sessao, tx: TxQueue::new(), counter: 0, eventos: vec![], atitude: vec![], vistos: vec![], apogeu: 0.0, pouso_v: 0.0 };
@@ -319,7 +319,7 @@ fn gravacao_de_bordo_tem_o_voo_inteiro() {
 fn missao(cenario: &str) -> (Vec<EventCode>, Board, Sim) {
     let s = boitata_bridge::scenario::find(cenario).unwrap();
     let p = s.profile();
-    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, dock: s.dock, date: Some(1_797_422_400_000.0) };
+    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, from: s.from, date: Some(1_797_422_400_000.0) };
     let mut placa = Board::new(&p, DEFAULT_KEY, 1);
     let mut sim = Sim::new(cfg, p).unwrap();
     sim.set_fails(s.fails);
@@ -355,7 +355,7 @@ fn missao(cenario: &str) -> (Vec<EventCode>, Board, Sim) {
 #[test]
 fn missoes_espaciais_do_chao_ao_destino() {
     use EventCode::*;
-    for s in boitata_bridge::scenario::scenarios().iter().filter(|s| s.group == "espaco" && !s.dock) {
+    for s in boitata_bridge::scenario::scenarios().iter().filter(|s| s.group == "espaco" && s.from == Start::Normal && s.id != "tripulada") {
         let (ev, placa, sim) = missao(s.id);
         let queimas = ev.iter().filter(|e| **e == BurnStart).count();
         println!("{}: {:?}, {queimas} queimas, {:.1} dias, {ev:?}", s.id, sim.mission().unwrap().status, sim.t() / 86_400.0);
@@ -372,7 +372,7 @@ fn missoes_espaciais_do_chao_ao_destino() {
 #[test]
 fn atitude_do_lancador_confere() {
     let s = boitata_bridge::scenario::find("cubesat").unwrap();
-    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, dock: s.dock, date: None };
+    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, from: s.from, date: None };
     let mut placa = Board::new(&s.profile(), DEFAULT_KEY, 1);
     let sessao = placa.fc.status().session;
     let mut sim = Sim::new(cfg, s.profile()).unwrap();
@@ -403,7 +403,7 @@ fn atitude_do_lancador_confere() {
 #[test]
 fn segundo_estagio_que_nao_acende_perde_a_missao() {
     let s = boitata_bridge::scenario::find("lua").unwrap();
-    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, dock: s.dock, date: None };
+    let cfg = Config { site: s.site, wind: s.wind, rail: s.rail, fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, from: s.from, date: None };
     let mut sim = Sim::new(cfg, s.profile()).unwrap();
     sim.set_fails(vec![Fail::SecondStage]);
     sim.mission_mut().unwrap().ignite();
@@ -412,4 +412,65 @@ fn segundo_estagio_que_nao_acende_perde_a_missao() {
     }
     assert_eq!(sim.mission().unwrap().status, Status::Failed);
     assert!(sim.truth().0.abs() < 2000.0);
+}
+
+#[test]
+fn volta_da_estacao_ate_o_mar() {
+    use EventCode::*;
+    let (ev, placa, sim) = missao("volta");
+    let m = sim.mission().unwrap();
+    println!("{:?} {:?} zona {:?}, {:.1} h, {:?}", m.status, ev, m.zone(), sim.t() / 3600.0, m.score);
+    assert_eq!(m.status, Status::Done);
+    for e in [Undocked, BurnStart, BurnEnd, Staging, Entry, DrogueCmd, DrogueOk, MainCmd, MainOk] {
+        assert!(ev.contains(&e), "{e:?}");
+    }
+    assert_eq!(placa.fc.state, State::Mains);
+    let s = m.score.clone().unwrap();
+    assert!(s.kind == "splash" && s.auto && s.total > 80.0, "{s:?}");
+}
+
+#[test]
+fn missao_tripulada_do_chao_ao_mar() {
+    use EventCode::*;
+    let (ev, _, sim) = missao("tripulada");
+    let m = sim.mission().unwrap();
+    println!("{:?} {:?} {:.1} h, sobrou {:.0} m/s, {:?}", m.status, ev, sim.t() / 3600.0, m.craft.dv(), m.score);
+    assert_eq!(m.status, Status::Done);
+    let order = [Liftoff, Separation, Docked, Undocked, Entry, DrogueOk, MainOk];
+    let at: Vec<_> = order.iter().map(|e| ev.iter().position(|x| x == e).unwrap_or_else(|| panic!("{e:?}"))).collect();
+    assert!(at.is_sorted(), "{at:?}");
+}
+
+#[test]
+fn pouso_na_lua_com_motor() {
+    let (ev, placa, sim) = missao("pouso_lua");
+    let m = sim.mission().unwrap();
+    let l = m.lander.as_ref().unwrap();
+    println!("{:?} {:?} {:?} {:.0} s, sobrou {:.0} kg, {:?}", m.status, ev, l.touch, sim.t(), m.craft.prop(), m.score);
+    assert_eq!(m.status, Status::Done);
+    assert_eq!(placa.fc.state, State::Down);
+    assert!(l.touch[0] < 2.0 && l.touch[1] < 0.6 && l.touch[3] < 20.0 && m.craft.prop() > 300.0, "{:?}", l.touch);
+}
+
+#[test]
+fn acoplagem_com_falhas_pelo_piloto_automatico() {
+    for f in [Fail::Thruster, Fail::Sensor, Fail::Camera] {
+        let p = boitata_bridge::scenario::find("acoplagem").unwrap().profile();
+        let cfg = Config { site: SITE, wind: (90.0, 4.0), rail: (0.0, 0.0), fail: vec![], no_pad_box: true, release_after: 3.0, loss: 0.0, seed: 5, in_orbit: false, from: Start::Near, date: None };
+        let mut placa = Board::new(&p, DEFAULT_KEY, 1);
+        let mut sim = Sim::new(cfg, p).unwrap();
+        sim.set_fails(vec![f]);
+        sim.mission_mut().unwrap().set_auto(true);
+        let mut tx = TxQueue::new();
+        for _ in 0..60_000 {
+            placa.step(&mut sim, 0.05, &mut tx);
+            tx.clear();
+            if sim.mission().unwrap().status != Status::Cruise {
+                break;
+            }
+        }
+        let m = sim.mission().unwrap();
+        println!("{f:?}: {:?} em {:.0} s, grupo {} reserva {} {:?}", m.status, sim.t(), m.closed, m.reserve, m.score);
+        assert_eq!(m.status, Status::Done, "{f:?}");
+    }
 }

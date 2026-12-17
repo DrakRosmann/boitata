@@ -9,7 +9,7 @@ export const MINE = 'meu'
 
 export const isDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
-export const FAILS = ['ignition', 'drogue', 'main', 'baro', 'gps', 'continuity', 'radio', 'reset', 'engine', 'second_stage', 'burn'] as const
+export const FAILS = ['ignition', 'drogue', 'main', 'baro', 'gps', 'continuity', 'radio', 'reset', 'engine', 'second_stage', 'burn', 'thruster', 'sensor', 'camera'] as const
 
 export type LinkConfig =
   | { kind: 'simulator'; preset: string; scenario?: string; time_scale?: number; fail?: string[] }
